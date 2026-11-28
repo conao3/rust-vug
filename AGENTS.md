@@ -71,14 +71,16 @@ the `vug record` commands of `docs/record.md`, which validate package records.
   verifies they are fresh.
 - `audit/` is a separate lake package that audits the deterministic functions
   with `#assay` (leanassay): every mutant must be killed by at least one
-  collected theorem. `Audit/Version.lean` covers `model.compare`;
+  collected theorem. `nix develop --command make audit` runs it
+  (`lake -d audit build --wfail`) on the developer's machine after a change
+  to one of these functions or its theorems. `Audit/Version.lean` covers `model.compare`;
   `Audit/Naming.lean` covers `model.validName`, `model.validVersion`,
   `model.shard`, `model.packageDir`, and `model.versionPath`. The exit-status
   constants are outside the audit: a theorem about a constant would only
   repeat its value.
 - `nix develop --command make check` runs `nix fmt -- --ci`,
   `cargo clippy --all-targets -- -D warnings`, `lake -d lean build --wfail`,
-  `lake -d audit build --wfail`, the generated-file freshness check, and
+  the generated-file freshness check, and
   `cargo test`.
 - Releases run only from `gh workflow run release.yml --ref master -f
   version_bump=patch`: one run bumps `Cargo.toml`, `Cargo.lock`, and both

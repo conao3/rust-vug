@@ -155,10 +155,12 @@ place of building them. It refuses entries the key didn't sign.
 
 ```console
 $ nix develop --command make check
+$ nix develop --command make audit
 ```
 
-This runs the format check, clippy, the Lean proof build, the leanassay audit,
-the generated-file consistency check, and the tests. `nix build` produces
+`make check` runs the format check, clippy, the Lean proof build, the
+generated-file consistency check, and the tests. `make audit` runs leanassay on
+the theorems; run it after changing a generated function or a theorem. `nix build` produces
 `./result/bin/vug`.
 
 ## Release
