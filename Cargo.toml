@@ -15,7 +15,7 @@ bzip2 = "0.6"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
-toml = "1.2.2"
+toml = "1.2.3"
 ureq = "3.5"
 url = "2.5"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
@@ -23,11 +23,11 @@ getrandom = "0.4"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 memchr = "2"
-object = { version = "0.39", default-features = false, features = ["elf", "read_core", "std", "unaligned"] }
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "lzip", "xz"] }
+object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std", "unaligned"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "lzip", "xz"] }
 tempfile = "3"
-zstd = "0.13"
-zip = { version = "9.5", default-features = false, features = ["deflate"] }
+zstd = "0.14"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 leanfran-build = "=0.14.0"

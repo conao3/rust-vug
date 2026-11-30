@@ -16,7 +16,11 @@ pub(crate) fn dynamic(data: &[u8]) -> Result<Option<Dynamic>, String> {
     if !data.starts_with(&elf::ELFMAG) {
         return Ok(None);
     }
-    match data.get(std::mem::offset_of!(elf::Ident, class)).copied() {
+    match data
+        .get(std::mem::offset_of!(elf::Ident, class))
+        .copied()
+        .map(elf::FileClass)
+    {
         Some(elf::ELFCLASS32) => parse::<elf::FileHeader32<Endianness>>(data),
         Some(elf::ELFCLASS64) => parse::<elf::FileHeader64<Endianness>>(data),
         _ => Err("invalid ELF class".into()),
@@ -25,12 +29,16 @@ pub(crate) fn dynamic(data: &[u8]) -> Result<Option<Dynamic>, String> {
 }
 
 pub(super) fn loadable(data: &[u8]) -> bool {
-    fn kind<Elf: FileHeader>(data: &[u8]) -> Option<u16> {
+    fn kind<Elf: FileHeader>(data: &[u8]) -> Option<elf::FileType> {
         let header = Elf::parse(data).ok()?;
         let endian = header.endian().ok()?;
         Some(header.e_type(endian))
     }
-    let object_type = match data.get(std::mem::offset_of!(elf::Ident, class)).copied() {
+    let object_type = match data
+        .get(std::mem::offset_of!(elf::Ident, class))
+        .copied()
+        .map(elf::FileClass)
+    {
         Some(elf::ELFCLASS32) => kind::<elf::FileHeader32<Endianness>>(data),
         Some(elf::ELFCLASS64) => kind::<elf::FileHeader64<Endianness>>(data),
         _ => None,
@@ -89,7 +97,7 @@ fn parse<Elf: FileHeader>(data: &[u8]) -> Result<Dynamic, String> {
                 .flatten()
         })
         .ok_or("ELF dynamic string table is outside the load segments")?;
-    let strings = StringTable::new(strings, 0, length);
+    let strings = StringTable::<&[u8]>::new(strings);
     for entry in entries {
         let tag = entry.tag(endian);
         if matches!(tag, elf::DT_NEEDED | elf::DT_RPATH | elf::DT_RUNPATH) {
