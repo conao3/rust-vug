@@ -38,6 +38,9 @@ system built from them boots in QEMU, from a kernel given to QEMU or through
 EFI firmware (OVMF). It switches between generations and builds its next
 generation on the machine. It hasn't been started on real hardware yet.
 
+The name comes from *vug*, a geological term for a small crystal-lined cavity
+inside rock, chosen to keep the command short.
+
 ```console
 $ vug version compare-versions --left 1.2.10 --right 1.2.9
 {
