@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -82,6 +82,13 @@ pub struct Host {
     pub trust: PathBuf,
 }
 
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct StoreState {
+    directory: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
 impl Host {
     pub fn local() -> Result<Self, E> {
         let (uid, ctx) = host::context()?;
@@ -159,7 +166,63 @@ impl Host {
         }
     }
     pub fn init_store(&self) -> Result<(), E> {
-        init_private(&self.store, self.uid)
+        init_private(&self.store, self.uid)?;
+        self.store_state(true)
+    }
+    pub fn check_store(&self) -> Result<bool, E> {
+        if !files::private_dir(&self.store, self.uid, false)? {
+            return Ok(false);
+        }
+        self.store_state(false)?;
+        Ok(true)
+    }
+    fn store_state(&self, initialize: bool) -> Result<(), E> {
+        let marker = self.store.join(".vug-state.json");
+        let directory = fs::canonicalize(&self.state)
+            .map_err(|_| Failure::invalid("the private store's state directory is unavailable"))?;
+        let metadata = fs::metadata(&directory).map_err(Failure::io)?;
+        let expected = StoreState {
+            directory,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound && initialize => {
+                match fs::symlink_metadata(self.store.join(".vug-owned")) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(Failure::io(e)),
+                    Ok(_) => {
+                        return Err(Failure::invalid(
+                            "the populated private store has no state binding",
+                        ));
+                    }
+                }
+                let mut file = tempfile::NamedTempFile::new_in(&self.store).map_err(Failure::io)?;
+                serde_json::to_writer(&mut file, &expected).map_err(Failure::io)?;
+                file.as_file().sync_all().map_err(Failure::io)?;
+                match file.persist_noclobber(&marker) {
+                    Ok(_) => File::open(&self.store)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(Failure::io)?,
+                    Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(Failure::io(e)),
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(Failure::invalid("the private store has no state binding"));
+            }
+            Err(e) => return Err(Failure::io(e)),
+        }
+        let bound: StoreState =
+            serde_json::from_str(&read_file(&marker, 16 * 1024).map_err(Failure::invalid)?)
+                .map_err(Failure::invalid)?;
+        if bound != expected {
+            return Err(Failure::invalid(
+                "the private store belongs to a different state directory",
+            ));
+        }
+        Ok(())
     }
 }
 

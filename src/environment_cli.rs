@@ -379,6 +379,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
     let host = Host::local()?;
     let profile = host.profile(&args.profile)?;
     if !args.apply && !host.state.exists() {
+        host.check_store()?;
         return Ok((
             Some(
                 json!({"schema_version":1, "retained_generations":[], "removed_generations":[], "removed_paths":[], "applied":false}),
@@ -387,6 +388,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
         ));
     }
     let _state = host.exclusive()?;
+    let store_bound = host.check_store()?;
     let mut owned = BTreeSet::<StorePath>::new();
     let mut current_drop = Vec::new();
     let mut current_keep = Vec::new();
@@ -471,7 +473,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
             }
         }
     }
-    let removed_paths = if private_dir(&host.store, host.uid, false)? {
+    let removed_paths = if store_bound {
         vug::nix_cache::collect_garbage(&host.store, &owned, !args.apply)
             .map_err(Failure::io)?
             .1

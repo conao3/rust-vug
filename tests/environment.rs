@@ -194,6 +194,10 @@ fi
     }
 
     fn cmd(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let path = std::env::join_paths(
             std::iter::once(self.path("bin")).chain(
                 std::env::var_os("PATH")
@@ -203,7 +207,8 @@ fi
             ),
         )
         .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_vug"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vug"));
+        command
             .current_dir(self.root.path())
             .args(args)
             .env_remove("XDG_CONFIG_HOME")
@@ -211,9 +216,8 @@ fi
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_DATA_HOME", self.path("store"))
-            .env("PATH", path)
-            .output()
-            .unwrap()
+            .env("PATH", path);
+        command
     }
 
     fn write_declaration(&self, host: &str) {
@@ -555,6 +559,38 @@ fn doctor_reports_active_roots_and_detects_missing_pin() {
     assert_eq!(check()["checks"]["gc_roots"], "passed");
     fs::remove_file(f.path("state/vug/profiles/fixture/generations/1/roots/0")).unwrap();
     assert_eq!(check()["checks"]["gc_roots"], "failed");
+}
+
+#[test]
+fn gc_cannot_prune_a_store_using_another_state_directory() {
+    let f = Fixture::new();
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+    let store = f.path("store/vug/nix-store");
+    let owned = store.join(".vug-owned");
+    fs::create_dir(&owned).unwrap();
+    fs::write(owned.join(OBJECT), "").unwrap();
+    let args = [
+        "store",
+        "gc",
+        "--apply",
+        "--profile",
+        "fixture",
+        "--keep",
+        "1",
+    ];
+
+    let output = f
+        .command(&args)
+        .env("XDG_STATE_HOME", f.path("other-state"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("belongs to a different state directory")
+    );
+    assert!(store.join(OBJECT).exists());
+    assert!(f.cmd(&args).status.success());
+    assert!(store.join(OBJECT).exists());
 }
 
 #[test]

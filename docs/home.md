@@ -50,6 +50,10 @@ Apply and recovery require a working systemd user manager, `Linger=yes`,
 and a vug executable installed at an immutable Nix store path. The worker
 is started as a transient user service, not as an SSH child process. Its
 status and journal live under `${XDG_STATE_HOME:-~/.local/state}/vug`.
+The private store under `${XDG_DATA_HOME:-~/.local/share}/vug/nix-store`
+is bound to the state directory on first use. Use a separate data directory
+when selecting a different state directory; GC refuses to prune a store
+whose state directory it cannot verify.
 Neither an unowned path with a `.backup` sibling nor a path with another
 owner is replaced. Managed user units do not override units from another
 owner. `tmux-server.service` is protected even when not named in trust
