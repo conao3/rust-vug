@@ -355,11 +355,16 @@ fn definition(path: &Path, store: &Path) -> io::Result<Value> {
     if !resolved.starts_with(store) {
         return Ok(json!({ "kind": "outside_store", "target": target }));
     }
-    if !fs::metadata(&resolved)?.is_file() {
+    let metadata = fs::metadata(&resolved)?;
+    if !metadata.is_file() {
         return Err(io::Error::other("unit definition is not a regular file"));
     }
+    let name = path.file_name().and_then(|name| name.to_str());
+    if metadata.len() == 0 && name.is_some_and(is_unit) {
+        return Ok(json!({ "kind": "masked" }));
+    }
     let alias = target.as_ref().and_then(|target| {
-        let name = path.file_name()?.to_str()?;
+        let name = name?;
         let target = target.file_name()?.to_str()?;
         (is_unit(name) && is_unit(target) && target != name).then_some(target)
     });
@@ -688,6 +693,21 @@ mod tests {
         assert_eq!(package_diff["packages"]["added"], json!([NEW_PACKAGE]));
         assert_eq!(package_diff["packages"]["removed"], json!([BASE_PACKAGE]));
         assert_eq!(package_diff["runtime_observations"], json!([]));
+    }
+
+    #[test]
+    fn a_zero_length_main_unit_is_masked_but_an_empty_drop_in_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path();
+        let unit = store.join("example.service");
+        let drop_in = store.join("example.service.d/override.conf");
+        write(&unit, "");
+        write(&drop_in, "");
+        assert_eq!(definition(&unit, store).unwrap()["kind"], "masked");
+        assert_eq!(definition(&drop_in, store).unwrap()["kind"], "definition");
+        fs::remove_file(&unit).unwrap();
+        symlink("/dev/null", &unit).unwrap();
+        assert_eq!(definition(&unit, store).unwrap()["kind"], "masked");
     }
 
     #[test]
