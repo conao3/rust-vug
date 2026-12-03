@@ -19,8 +19,21 @@ pub struct ManagedUnit {
     pub config: String,
     start: Vec<String>,
     reload: Vec<String>,
+    #[serde(default)]
+    pub credentials: Vec<String>,
+    #[serde(default)]
+    pub credential_unit: Option<CredentialUnit>,
+    #[serde(default)]
+    credential_digest: Option<String>,
     pub policy: RestartPolicy,
     pub protected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialUnit {
+    pub name: String,
+    pub path: PathBuf,
+    pub config: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,13 +48,20 @@ pub struct UnitPlan {
     pub before: Snapshot,
     pub after: Leaf,
     pub invocation: String,
+    #[serde(default)]
+    credential_unit: Option<CredentialUnit>,
 }
 
 pub fn unit_path(name: &str) -> String {
     format!("{SYSTEMD_DIR}/{name}")
 }
 
-fn escaped(argument: &str) -> String {
+pub fn credential_unit_name(profile: &str, unit: &str) -> String {
+    let name = vug::starlark::sha256(format!("{profile}/{unit}").as_bytes());
+    format!("vug-credentials-{name}.service")
+}
+
+pub fn escaped(argument: &str) -> String {
     let mut result = String::from("\"");
     for c in argument.chars() {
         match c {
@@ -63,7 +83,7 @@ fn escaped(argument: &str) -> String {
     result
 }
 
-fn exec(values: &[String]) -> String {
+pub fn exec(values: &[String]) -> String {
     format!(
         ":{}",
         values
@@ -79,9 +99,6 @@ pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, 
     let dir = host.generation(&declaration.profile.id, n)?;
     let mut result = BTreeMap::new();
     for (name, unit) in &declaration.units {
-        if !unit.credentials.is_empty() {
-            return Err(Failure::invalid("units with credentials are not enabled"));
-        }
         let output = checked.lock.output(&unit.package, &unit.output);
         let entry = |file: &str, args: &[String]| -> Vec<String> {
             std::iter::once(format!("{output}/{file}"))
@@ -94,35 +111,37 @@ pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, 
             .as_ref()
             .map(|p| entry(p, &unit.reload_args))
             .unwrap_or_default();
-        let mut config = format!("[Service]\nType=exec\nExecStart={}\n", exec(&start));
+        let credential_unit = if unit.credentials.is_empty() {
+            None
+        } else {
+            Some(crate::environment_credentials::definition(
+                host, checked, n, name,
+            )?)
+        };
+        let credential_digest = credential_unit
+            .as_ref()
+            .map(|_| crate::environment_credentials::fingerprint(checked, &unit.credentials))
+            .transpose()?;
+        let mut config = String::new();
+        if let Some(support) = &credential_unit {
+            writeln!(
+                config,
+                "[Unit]\nRequires={}\nAfter={}",
+                support.name, support.name
+            )
+            .unwrap();
+        }
+        writeln!(config, "[Service]\nType=exec\nExecStart={}", exec(&start)).unwrap();
+        for id in &unit.credentials {
+            let scope = crate::environment_credentials::scope(&declaration.profile.id, n);
+            writeln!(
+                config,
+                "LoadCredential={id}:%t/vug/credentials/{scope}/{id}"
+            )
+            .unwrap();
+        }
         if declaration.profile.store_backend == Backend::VugOwned {
-            writeln!(config, "PrivateUsers=yes").unwrap();
-            let mut paths = BTreeSet::new();
-            let mut pending = vec![output];
-            while let Some(path) = pending.pop() {
-                if paths.insert(path) {
-                    pending.extend(
-                        checked.lock.closure[path]
-                            .references
-                            .iter()
-                            .map(String::as_str),
-                    );
-                }
-            }
-            for path in paths {
-                let physical = host.store.join(Path::new(path).file_name().unwrap());
-                let physical = physical
-                    .to_str()
-                    .filter(|p| !p.contains(':'))
-                    .ok_or_else(|| Failure::invalid("unsupported systemd bind source path"))?;
-                writeln!(
-                    config,
-                    "BindReadOnlyPaths={}:{}",
-                    escaped(physical),
-                    escaped(path)
-                )
-                .unwrap();
-            }
+            bind_outputs(host, checked, vec![output], &mut config)?;
         }
         if !reload.is_empty() {
             writeln!(config, "ExecReload={}", exec(&reload)).unwrap();
@@ -135,12 +154,50 @@ pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, 
                 config,
                 start,
                 reload,
+                credentials: unit.credentials.clone(),
+                credential_unit,
+                credential_digest,
                 policy: unit.restart_policy,
                 protected: unit.protected,
             },
         );
     }
     Ok(result)
+}
+
+pub fn bind_outputs<'a>(
+    host: &Host,
+    checked: &'a Checked,
+    mut pending: Vec<&'a str>,
+    config: &mut String,
+) -> Result<(), E> {
+    writeln!(config, "PrivateUsers=yes").unwrap();
+    let mut paths = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if paths.insert(path) {
+            pending.extend(
+                checked.lock.closure[path]
+                    .references
+                    .iter()
+                    .map(String::as_str),
+            );
+        }
+    }
+    for path in paths {
+        let physical = host.store.join(Path::new(path).file_name().unwrap());
+        let physical = physical
+            .to_str()
+            .filter(|p| !p.contains(':'))
+            .ok_or_else(|| Failure::invalid("unsupported systemd bind source path"))?;
+        writeln!(
+            config,
+            "BindReadOnlyPaths={}:{}",
+            escaped(physical),
+            escaped(path)
+        )
+        .unwrap();
+    }
+    Ok(())
 }
 
 pub type Planned = (
@@ -219,7 +276,7 @@ pub fn plan(
         let active = state.active()?;
         let policy = next.or(prior).unwrap().policy;
         let changed = match (prior, next) {
-            (Some(a), Some(b)) => a.config != b.config,
+            (Some(a), Some(b)) => !same_definition(a, b),
             (None, None) => false,
             _ => true,
         };
@@ -245,6 +302,7 @@ pub fn plan(
                     (RestartPolicy::Restart, Some(_), Some(_), true) => "restart",
                     (RestartPolicy::Reload, Some(a), Some(b), true)
                         if a.start == b.start
+                            && a.credential_digest == b.credential_digest
                             && !a.reload.is_empty()
                             && state.get("CanReload") == "yes" =>
                     {
@@ -261,12 +319,22 @@ pub fn plan(
         {
             applied.path = prior.path.clone();
             applied.generation = prior.generation;
+            applied.credential_unit = prior.credential_unit.clone();
+            applied.config.clone_from(&prior.config);
         }
         if matches!(action, "reload" | "restart" | "stop" | "start") {
             if !state.get("Job").is_empty() && state.get("Job") != "0" {
                 return Err(Failure::invalid(format!("pending job for {name}")));
             }
-            related(&state, name, action, trust, &mut seen)?;
+            related(
+                host,
+                &state,
+                name,
+                action,
+                trust,
+                prior.and_then(|u| u.credential_unit.as_ref()),
+                &mut seen,
+            )?;
         }
         let observe_activity = matches!(action, "reload" | "restart" | "stop" | "start");
         let fields = unit_fields(&state, observe_activity);
@@ -274,6 +342,7 @@ pub fn plan(
         let after = applied
             .as_ref()
             .map_or(Leaf::Missing, |unit| Leaf::Symlink(unit.path.clone()));
+        let credential_unit = applied.as_ref().and_then(|u| u.credential_unit.clone());
         if let Some(unit) = applied {
             links.insert(name.clone(), unit);
         }
@@ -295,9 +364,104 @@ pub fn plan(
             } else {
                 String::new()
             },
+            credential_unit,
+        });
+    }
+    for name in names_for_credentials(previous, &links) {
+        let helper = |units: &BTreeMap<String, ManagedUnit>| {
+            units.get(&name).and_then(|u| u.credential_unit.clone())
+        };
+        let prior = helper(previous);
+        let target = helper(&links);
+        let support_name = target.as_ref().or(prior.as_ref()).unwrap().name.clone();
+        if trust.protected_units.binary_search(&support_name).is_ok() {
+            return Err(Failure::invalid(format!(
+                "credential preparation unit is protected: {support_name}"
+            )));
+        }
+        let before = snapshot(&host.home, &unit_path(&support_name))?;
+        let owner = before.leaf.owner(prior.as_ref().map(|p| p.path.as_path()));
+        if before.backup
+            || (prior.is_some() && owner != "vug")
+            || !matches!(owner, "unowned" | "vug")
+        {
+            return Err(Failure::collision(&unit_path(&support_name), owner));
+        }
+        let state = UnitState::fetch(&support_name)?;
+        if let Some(prior) = &prior {
+            check_credential_unit(host, &state, prior)?;
+        } else if state.get("LoadState") != "not-found" {
+            return Err(Failure::collision(&support_name, unit_owner(&state)));
+        }
+        if !matches!(state.get("Job"), "" | "0") || state.active()? {
+            return Err(Failure::preconditions(
+                "credential preparation unit is busy",
+            ));
+        }
+        seen.insert(support_name.clone(), unit_fields(&state, true));
+        let after = target.map_or(Leaf::Missing, |unit| Leaf::Symlink(unit.path));
+        plans.push(UnitPlan {
+            name: support_name,
+            owner: "vug".into(),
+            action: if before.leaf == after {
+                "none"
+            } else {
+                "definition"
+            }
+            .into(),
+            protected: false,
+            guard: "allowed".into(),
+            active_state: state.get("ActiveState").into(),
+            before,
+            after,
+            invocation: state.get("InvocationID").into(),
+            credential_unit: None,
         });
     }
     Ok((plans, links, seen))
+}
+
+fn names_for_credentials(
+    previous: &BTreeMap<String, ManagedUnit>,
+    next: &BTreeMap<String, ManagedUnit>,
+) -> BTreeSet<String> {
+    previous
+        .iter()
+        .chain(next)
+        .filter(|(_, unit)| unit.credential_unit.is_some())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn same_definition(a: &ManagedUnit, b: &ManagedUnit) -> bool {
+    a.credential_digest == b.credential_digest
+        && a.config
+            .lines()
+            .filter(|l| !l.starts_with("LoadCredential="))
+            .eq(b
+                .config
+                .lines()
+                .filter(|l| !l.starts_with("LoadCredential=")))
+}
+
+fn check_credential_unit(
+    host: &Host,
+    state: &UnitState,
+    support: &CredentialUnit,
+) -> Result<(), E> {
+    let fragment = Path::new(state.get("FragmentPath"));
+    if state.get("LoadState") != "loaded"
+        || (fragment != support.path && fragment != host.home.join(unit_path(&support.name)))
+        || !state.get("DropInPaths").is_empty()
+        || state.get("NeedDaemonReload") == "yes"
+        || state
+            .get("Names")
+            .split_ascii_whitespace()
+            .any(|n| n != support.name)
+    {
+        return Err(Failure::collision(&support.name, "unknown"));
+    }
+    Ok(())
 }
 
 fn unit_fields(state: &UnitState, activity: bool) -> Value {
@@ -327,10 +491,12 @@ fn unit_owner(state: &UnitState) -> &'static str {
 }
 
 fn related(
+    host: &Host,
     state: &UnitState,
     name: &str,
     action: &str,
     trust: &crate::environment_lock::Trust,
+    support: Option<&CredentialUnit>,
     seen: &mut BTreeMap<String, Value>,
 ) -> Result<(), E> {
     if !state.get("Conflicts").is_empty() || !state.get("ConflictedBy").is_empty() {
@@ -377,6 +543,11 @@ fn related(
             continue;
         }
         let dependency = UnitState::fetch(&target)?;
+        if let Some(support) = support.filter(|unit| unit.name == target) {
+            check_credential_unit(host, &dependency, support)?;
+            seen.insert(target, unit_fields(&dependency, false));
+            continue;
+        }
         let observer = format!(" {target} ");
         if ["Requires", "Wants", "BindsTo"]
             .iter()
@@ -432,7 +603,15 @@ pub fn run_job(
                 "another unit definition took over the removed unit",
             ));
         }
-        related(&state, &plan.name, action, trust, &mut BTreeMap::new())?;
+        related(
+            host_state,
+            &state,
+            &plan.name,
+            action,
+            trust,
+            plan.credential_unit.as_ref(),
+            &mut BTreeMap::new(),
+        )?;
         host::systemctl(&["--job-mode=fail", action, "--", &plan.name])
             .map_err(|error| Failure::unit_job(error.message))?;
     }

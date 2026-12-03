@@ -80,7 +80,7 @@ fn read_open(path: &Path, file: File, limit: usize) -> Result<String, String> {
     Ok(text)
 }
 
-fn read_owned(path: &Path, uid: u32, forbidden: u32, limit: usize) -> Result<String, String> {
+pub fn open_owned(path: &Path, uid: u32, forbidden: u32, limit: usize) -> Result<File, String> {
     if !path.is_absolute() {
         return Err("trust input must be an absolute path".into());
     }
@@ -90,10 +90,17 @@ fn read_owned(path: &Path, uid: u32, forbidden: u32, limit: usize) -> Result<Str
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if meta.uid() != uid || meta.mode() & forbidden != 0 {
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & forbidden != 0 {
         return Err(format!("wrong owner or permissions: {}", path.display()));
     }
-    read_open(path, file, limit)
+    if meta.len() > limit as u64 {
+        return Err(format!("size limit exceeded: {}", path.display()));
+    }
+    Ok(file)
+}
+
+fn read_owned(path: &Path, uid: u32, forbidden: u32, limit: usize) -> Result<String, String> {
+    read_open(path, open_owned(path, uid, forbidden, limit)?, limit)
 }
 
 fn cache_url(value: &str) -> Result<Url, String> {

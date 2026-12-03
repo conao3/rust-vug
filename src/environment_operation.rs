@@ -497,6 +497,14 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     }
     verify_roots(host, plan.id(), plan.fixed.to_generation, &target)?;
     env::manifest(host, plan.id(), plan.fixed.to_generation)?;
+    op.action("credentials-preflight", || {
+        crate::environment_credentials::preflight(
+            host,
+            &checked.trust,
+            &target,
+            plan.fixed.to_generation,
+        )
+    })?;
     op.phase("running", "prepared")?;
     op.phase("running", "rechecking")?;
     op.plan.reload(host, plan.kind == "apply")?;
@@ -567,9 +575,22 @@ fn prepare(host: &Host, checked: &Checked, target: &Manifest, dir: &Path) -> Res
         fs::create_dir_all(destination.parent().unwrap()).map_err(Failure::io)?;
         env::save_read_only(&destination, &checked.data[&file.source])?;
     }
+    if !target.declaration.secrets.is_empty() {
+        let encrypted = dir.join("encrypted");
+        files::private_dir(&encrypted, host.uid, true)?;
+        for (id, secret) in &target.declaration.secrets {
+            env::save_read_only(
+                &encrypted.join(format!("{id}.yaml")),
+                &checked.data[&secret.sops_file],
+            )?;
+        }
+    }
     for (name, unit) in &target.units {
         if unit.path == dir.join("units").join(name) {
             env::save_read_only(&unit.path, unit.config.as_bytes())?;
+            if let Some(support) = &unit.credential_unit {
+                env::save_read_only(&support.path, support.config.as_bytes())?;
+            }
         }
     }
     let backend = target.declaration.profile.store_backend;

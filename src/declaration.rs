@@ -377,6 +377,7 @@ impl Declaration {
         for (name, unit) in &mut self.units {
             check(
                 unit_name(name)
+                    && !name.starts_with("vug-credentials-")
                     && has_output(&unit.package, &unit.output)
                     && executable_and_args(&unit.executable, &unit.args)
                     && unit

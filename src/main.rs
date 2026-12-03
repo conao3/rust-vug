@@ -3,6 +3,8 @@ mod environment;
 #[cfg(target_os = "linux")]
 mod environment_cli;
 #[cfg(target_os = "linux")]
+mod environment_credentials;
+#[cfg(target_os = "linux")]
 mod environment_files;
 #[cfg(target_os = "linux")]
 mod environment_host;
@@ -429,6 +431,31 @@ fn print_environment(
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__home-credentials")
+    {
+        unsafe { libc::umask(0o077) };
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let result = match args.as_slice() {
+            [profile, generation, unit] => generation
+                .parse::<u64>()
+                .map_err(environment::Failure::invalid)
+                .and_then(|n| {
+                    environment::Host::local()
+                        .and_then(|host| environment_credentials::worker(&host, profile, n, unit))
+                }),
+            _ => Err(environment::Failure::invalid(
+                "invalid credential worker arguments",
+            )),
+        };
+        if let Err(error) = result {
+            eprintln!("credential preparation failed: {}", error.code);
+            std::process::exit(error.exit);
+        }
+        std::process::exit(0);
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os()
         .nth(1)

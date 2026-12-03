@@ -78,7 +78,7 @@ pub struct Host {
     pub home: PathBuf,
     pub state: PathBuf,
     pub store: PathBuf,
-    trust: PathBuf,
+    pub trust: PathBuf,
 }
 
 impl Host {
@@ -358,6 +358,8 @@ pub struct Manifest {
     pub lock: Lock,
     pub files: BTreeMap<String, PathBuf>,
     file_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    secret_hashes: BTreeMap<String, String>,
     pub units: BTreeMap<String, ManagedUnit>,
 }
 
@@ -466,6 +468,12 @@ fn make_plan(
                     .dotfiles
                     .iter()
                     .map(|(k, f)| (k.clone(), sha256(&checked.data[&f.source])))
+                    .collect(),
+                secret_hashes: checked
+                    .declaration
+                    .secrets
+                    .iter()
+                    .map(|(id, secret)| (id.clone(), sha256(&checked.data[&secret.sops_file])))
                     .collect(),
                 units: BTreeMap::new(),
             },
@@ -686,6 +694,25 @@ pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
     {
         return Err(Failure::preconditions("generation file index changed"));
     }
+    if !manifest
+        .secret_hashes
+        .keys()
+        .eq(manifest.declaration.secrets.keys())
+    {
+        return Err(Failure::preconditions(
+            "encrypted generation input index changed",
+        ));
+    }
+    for (id, expected) in &manifest.secret_hashes {
+        let entry = Path::new("encrypted").join(format!("{id}.yaml"));
+        if !identifier(id)
+            || &sha256(
+                &read_beneath(&path, &entry, 16 * 1024 * 1024).map_err(Failure::preconditions)?,
+            ) != expected
+        {
+            return Err(Failure::preconditions("encrypted generation input changed"));
+        }
+    }
     for (name, unit) in &manifest.units {
         let dir = host.generation(id, unit.generation)?;
         let entry = Path::new("units").join(name);
@@ -697,6 +724,18 @@ pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
             return Err(Failure::preconditions(format!(
                 "managed unit definition changed: {name}"
             )));
+        }
+        if let Some(support) = &unit.credential_unit {
+            let entry = Path::new("units").join(&support.name);
+            if support.name != units::credential_unit_name(id, name)
+                || support.path != dir.join(&entry)
+                || read_beneath(&dir, &entry, 1024 * 1024).map_err(Failure::preconditions)?
+                    != support.config.as_bytes()
+            {
+                return Err(Failure::preconditions(
+                    "credential preparation unit changed",
+                ));
+            }
         }
     }
     Ok(manifest)

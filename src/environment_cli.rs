@@ -133,7 +133,7 @@ fn plan(host: &Host, args: &PlanArgs, generation: Option<u64>) -> Output {
     Ok((Some(serde_json::to_value(plan).map_err(Failure::io)?), 0))
 }
 
-fn lease(dir: &Path) -> Result<File, E> {
+pub fn lease(dir: &Path) -> Result<File, E> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -252,7 +252,7 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
     Ok(host::unix_exit(status))
 }
 
-fn mount_command(host: &Host, manifest: &env::Manifest) -> Result<Command, E> {
+pub fn mount_command(host: &Host, manifest: &env::Manifest) -> Result<Command, E> {
     let bwrap = host::bwrap()?;
     let mut command = Command::new(bwrap);
     command.args([
@@ -462,6 +462,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
             } else if selected {
                 current_drop.push(n);
                 if args.apply {
+                    crate::environment_credentials::collect(&host, &id, n)?;
                     fs::remove_dir_all(dir).map_err(Failure::io)?;
                 }
             }
