@@ -54,7 +54,7 @@ $ vug version compare-versions --left 1.2.10 --right 1.2.9
 |---|---|
 | [docs/record.md](docs/record.md) | Package records, the build kinds, the canonical form |
 | [docs/build.md](docs/build.md) | Store paths, the seed, the compiler wrappers, the C++ runtime, how a build finds its dependencies |
-| [docs/system.md](docs/system.md) | System and service records, the layout of a machine, switching and rolling back |
+| [docs/system.md](docs/system.md) | NixOS candidate observation; system and service records, switching and rolling back |
 | [docs/home.md](docs/home.md) | User environment records, reusable fragments, and composition |
 | [docs/merge-checks.md](docs/merge-checks.md) | Merge scope, check results, and merge decisions |
 | [docs/cache.md](docs/cache.md) | Binary caches, signatures, garbage collection |
@@ -117,6 +117,14 @@ slsh version 0.9.4-0; S-Lang version: 2.3.3
 `/vug/store`, which dynamically linked programs need.
 
 ## Systems
+
+On NixOS, compare a built candidate with the running generation without switching:
+
+```sh
+vug system observe-os --candidate "$(readlink -f ./result)"
+```
+
+The command reports JSON with the local store closure and unit differences, optional dry-activation output, and effects it cannot observe. See [NixOS candidate observation](docs/system.md#nixos-candidate-observation).
 
 ```console
 $ vug system build-system --root . --name minimal

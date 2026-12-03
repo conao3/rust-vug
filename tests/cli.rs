@@ -7,6 +7,28 @@ fn vug(args: &[&str]) -> Output {
         .expect("run vug")
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn observe_os_cli_requires_a_store_path_and_json_output() {
+    let help = vug(&["system", "observe-os", "help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--dry-activate"));
+    let missing = vug(&["system", "observe-os"]);
+    assert_eq!(missing.status.code(), Some(252));
+    let invalid = vug(&["system", "observe-os", "--candidate", "./result"]);
+    assert_eq!(invalid.status.code(), Some(254));
+    assert!(invalid.stdout.is_empty());
+    let text = vug(&[
+        "system",
+        "observe-os",
+        "--candidate",
+        "./result",
+        "--output",
+        "text",
+    ]);
+    assert_eq!(text.status.code(), Some(252));
+}
+
 fn compare(left: &str, right: &str) -> Output {
     vug(&[
         "version",
