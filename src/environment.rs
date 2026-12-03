@@ -311,7 +311,7 @@ pub struct Fixed {
     pub from_generation: Option<u64>,
     pub to_generation: u64,
     forward: bool,
-    allow_protected: BTreeSet<String>,
+    pub allow_protected: BTreeSet<String>,
     outputs: Vec<Output>,
     pub files: Vec<FilePlan>,
     pub units: Vec<UnitPlan>,

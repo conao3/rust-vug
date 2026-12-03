@@ -77,6 +77,31 @@ struct Event {
     event: String,
     target: String,
     code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<JobState>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct JobState {
+    boot: String,
+    active: String,
+    invocation: String,
+}
+
+impl JobState {
+    fn matches(&self, state: &UnitState, boot: &str) -> bool {
+        self.boot == boot && same_activity(state, &self.active, &self.invocation)
+    }
+}
+
+fn same_activity(state: &UnitState, active: &str, invocation: &str) -> bool {
+    matches!(state.get("Job"), "" | "0")
+        && state.get("ActiveState") == active
+        && state.get("InvocationID") == invocation
+}
+
+fn unit_job(action: &str) -> bool {
+    matches!(action, "reload" | "restart" | "start" | "stop")
 }
 
 struct Operation {
@@ -198,6 +223,15 @@ impl Operation {
         self.snapshot()
     }
     fn event(&mut self, event: &str, target: &str, code: Option<&str>) -> Result<(), E> {
+        self.write_event(event, target, code, None)
+    }
+    fn write_event(
+        &mut self,
+        event: &str,
+        target: &str,
+        code: Option<&str>,
+        unit: Option<JobState>,
+    ) -> Result<(), E> {
         self.seq += 1;
         let line = Event {
             seq: self.seq,
@@ -206,6 +240,7 @@ impl Operation {
             event: event.into(),
             target: target.into(),
             code: code.map(str::to_owned),
+            unit,
         };
         let mut file = OpenOptions::new()
             .append(true)
@@ -231,6 +266,32 @@ impl Operation {
                 Err(error)
             }
         }
+    }
+    fn job(
+        &mut self,
+        host: &Host,
+        plan: &units::UnitPlan,
+        trust: &crate::environment_lock::Trust,
+    ) -> Result<(), E> {
+        let target = format!("job:{}", plan.name);
+        self.event("intent", &target, None)?;
+        if let Err(error) = units::run_job(host, plan, trust) {
+            self.event("error", &target, Some(error.code))?;
+            return Err(error);
+        }
+        let state = UnitState::fetch(&plan.name)?;
+        let active = state.active()?;
+        if !matches!(state.get("Job"), "" | "0")
+            || (active && (plan.action == "stop" || state.get("InvocationID").is_empty()))
+        {
+            return Err(Failure::io("unit job outcome could not be confirmed"));
+        }
+        let observed = JobState {
+            boot: boot_id()?,
+            active: state.get("ActiveState").into(),
+            invocation: state.get("InvocationID").into(),
+        };
+        self.write_event("done", &target, None, Some(observed))
     }
 }
 
@@ -626,12 +687,11 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
         if unit.after == unit.before.leaf {
             continue;
         }
-        let result = op.action(&format!("job:{}", unit.name), || {
-            if unit.action == "definition" {
-                return Ok(());
-            }
-            units::run_job(host, unit, &checked.trust)
-        });
+        let result = if unit_job(&unit.action) {
+            op.job(host, unit, &checked.trust)
+        } else {
+            Ok(())
+        };
         op.status.units[i].result = if result.is_ok() { "done" } else { "failed" }.into();
         op.snapshot()?;
         result?;
@@ -775,7 +835,6 @@ fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
             .iter()
             .any(|e| e.target == target && e.event == "intent" && e.phase != "recovering")
     };
-    let mut uncertain = false;
     let plan = op.plan.clone();
     let reverse = |path: &str, previous: &files::Snapshot, proposed: &Leaf| -> Result<(), E> {
         let actual = files::snapshot(&host.home, path)?;
@@ -797,23 +856,6 @@ fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
                 reverse(&units::unit_path(&unit.name), &unit.before, &unit.after)
             })?;
         }
-        let job = format!("job:{}", unit.name);
-        if matches!(
-            unit.action.as_str(),
-            "reload" | "restart" | "start" | "stop"
-        ) && attempted(&job)
-        {
-            let state = UnitState::fetch(&unit.name)?;
-            if state.get("InvocationID") != unit.invocation
-                || state.get("ActiveState") != unit.active_state
-                || !matches!(state.get("Job"), "" | "0")
-                || !events
-                    .iter()
-                    .any(|e| e.target == job && matches!(e.event.as_str(), "done" | "error"))
-            {
-                uncertain = true;
-            }
-        }
     }
     for file in plan.fixed.files.iter().rev() {
         let target = format!("file:{}", file.path);
@@ -834,6 +876,77 @@ fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
         op.action("daemon-reload", || {
             host::systemctl(&["daemon-reload"]).map(|_| ())
         })?;
+    }
+    restore_jobs(host, op, &events)
+}
+
+fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(), E> {
+    let plan = op.plan.clone();
+    let boot = boot_id()?;
+    let mut uncertain = false;
+    for unit in plan
+        .fixed
+        .units
+        .iter()
+        .rev()
+        .filter(|u| unit_job(&u.action))
+    {
+        let target = format!("job:{}", unit.name);
+        let latest = |recovering| {
+            events
+                .iter()
+                .rev()
+                .find(|event| event.target == target && (event.phase == "recovering") == recovering)
+        };
+        let Some(forward) = latest(false) else {
+            continue;
+        };
+        let state = UnitState::fetch(&unit.name)?;
+        if let Some(undo) = latest(true) {
+            uncertain |= !undo.unit.as_ref().is_some_and(|s| s.matches(&state, &boot));
+            continue;
+        }
+        if forward.event == "error" && same_activity(&state, &unit.active_state, &unit.invocation) {
+            continue;
+        }
+        if !forward
+            .unit
+            .as_ref()
+            .is_some_and(|s| s.matches(&state, &boot))
+        {
+            uncertain = true;
+            continue;
+        }
+        let trust = crate::environment_lock::Trust::load(&host.trust, host.uid)
+            .map_err(Failure::invalid)?;
+        if (unit.name == "tmux-server.service" || trust.protected_units.contains(&unit.name))
+            && !plan.fixed.allow_protected.contains(&unit.name)
+        {
+            uncertain = true;
+            continue;
+        }
+        let mut undo = unit.clone();
+        undo.action = match unit.action.as_str() {
+            "start" if !state.active()? => continue,
+            "start" => "stop",
+            "stop" => "start",
+            "reload" if !state.active()? || state.get("CanReload") != "yes" => {
+                uncertain = true;
+                continue;
+            }
+            action => action,
+        }
+        .into();
+        undo.after = unit.before.leaf.clone();
+        undo.active_state = state.get("ActiveState").into();
+        undo.invocation = state.get("InvocationID").into();
+        undo.credential_unit = plan
+            .fixed
+            .from_generation
+            .map(|n| env::manifest(host, plan.id(), n))
+            .transpose()?
+            .and_then(|prior| prior.units.get(&unit.name)?.credential_unit.clone());
+        op.job(host, &undo, &trust)?;
     }
     if uncertain {
         return Err(Failure::io(

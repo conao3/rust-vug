@@ -101,16 +101,30 @@ fixture-cache = "{public}"
             fixture.path("bin/systemctl"),
             r#"#!/bin/sh
 root="$HOME/.."
+for name do :; done
+case "$name" in
+  vug-demo.service) invocation="$root/invocation" ;;
+  vug-second.service) invocation="$root/second-invocation" ;;
+  *) invocation="$root/invocation-$name" ;;
+esac
 printf '%s\n' "$*" >> "$root/systemctl.log"
 case " $* " in
   *UnitPath*) printf '%s\n' "$HOME/.config/systemd/user"; exit 0 ;;
   *daemon-reload*) exit 0 ;;
   *--job-mode=fail*)
+    case "$(cat "$root/job-mode" 2>/dev/null):$name" in
+      second-fails:vug-second.service) exit 1 ;;
+      second-unknown:vug-second.service) printf 'other' > "$invocation"; exit 1 ;;
+    esac
     case "$(cat "$root/job-mode" 2>/dev/null)" in
       fail) exit 1 ;;
-      unknown) printf 'other' > "$root/invocation"; exit 1 ;;
+      unknown) printf 'other' > "$invocation"; exit 1 ;;
     esac
-    printf 'applied' > "$root/invocation"
+    case " $* " in
+      *" stop "*) rm -f "$invocation" ;;
+      *" reload "*) ;;
+      *) printf '%s' "$$" > "$invocation" ;;
+    esac
     exit 0 ;;
   *vug-apply-*) printf 'LoadState=loaded\nActiveState=active\n'; exit 0 ;;
   *unrelated.timer*)
@@ -125,7 +139,6 @@ case " $* " in
     fi
     exit 0 ;;
 esac
-for name do :; done
 link="$HOME/.config/systemd/user/$name"
 if [ -L "$link" ]; then
   printf 'LoadState=loaded\nFragmentPath=%s\nNames=%s\nCanReload=yes\n' "$link" "$name"
@@ -137,8 +150,8 @@ if [ "$name" = vug-demo.service ] && [ -f "$root/slice-fragment" ]; then
 fi
 if [ "${name#vug-credentials-}" != "$name" ]; then
   printf 'ActiveState=inactive\n'
-elif [ -f "$root/invocation" ]; then
-  printf 'ActiveState=active\nInvocationID=%s\n' "$(cat "$root/invocation")"
+elif [ -f "$invocation" ]; then
+  printf 'ActiveState=active\nInvocationID=%s\n' "$(cat "$invocation")"
 else
   printf 'ActiveState=inactive\n'
 fi
@@ -162,6 +175,21 @@ fi
             if protected { "True" } else { "False" }
         );
         fs::write(path, text.replace("    }\n", &format!("{extra}    }}\n"))).unwrap();
+        self.write_lock("https://fixture.invalid");
+    }
+
+    fn two_units(&self, arg: &str) {
+        self.unit("vug-demo.service", arg, "restart", false);
+        let path = self.path("vug.star");
+        let text = fs::read_to_string(&path).unwrap();
+        let (before, units) = text.split_once("\"units\": {").unwrap();
+        let (first, after) = units.split_once("}},\n").unwrap();
+        let second = first.replace("vug-demo.service", "vug-second.service");
+        fs::write(
+            path,
+            format!("{before}\"units\": {{{first}}}, {second}}}}},\n{after}"),
+        )
+        .unwrap();
         self.write_lock("https://fixture.invalid");
     }
 
@@ -697,6 +725,46 @@ fn failed_restart_restores_definitions_but_unknown_jobs_require_recovery() {
         .unwrap();
         assert!(journal.contains("\"target\":\"job:vug-demo.service\""));
         assert!(journal.contains("\"phase\":\"recovering\""));
+    }
+}
+
+#[test]
+fn partial_apply_restarts_the_restored_definition_and_does_not_repeat_the_recovery_job() {
+    for (mode, expected) in [
+        ("second-fails", "rolled_back"),
+        ("second-unknown", "needs_recovery"),
+    ] {
+        let f = Fixture::with_unit();
+        f.two_units("one");
+        let (initial, _) = f.perform(&f.plan(), 1);
+        assert_eq!(initial.status.code(), Some(0), "{initial:?}");
+        let original_second = fs::read(f.path("second-invocation")).unwrap();
+        let unit = f.path("home/.config/systemd/user/vug-demo.service");
+        let before = fs::read_link(&unit).unwrap();
+        fs::write(f.path("systemctl.log"), "").unwrap();
+        f.two_units("two");
+        fs::write(f.path("job-mode"), mode).unwrap();
+        let (output, status) = f.perform(&f.plan(), 2);
+        assert_eq!(output.status.code(), Some(255), "{output:?}");
+        assert_eq!(status["state"], expected);
+        assert_eq!(status["active_generation"], 1);
+        assert_eq!(fs::read_link(&unit).unwrap(), before);
+        let restarts = || {
+            fs::read_to_string(f.path("systemctl.log"))
+                .unwrap()
+                .matches("--job-mode=fail restart -- vug-demo.service")
+                .count()
+        };
+        assert_eq!(restarts(), 2);
+        if expected == "needs_recovery" {
+            fs::write(f.path("second-invocation"), original_second).unwrap();
+            let id = "00000000-0000-4000-8000-000000000002";
+            f.cmd(&["__home-worker", "recover", id]);
+            let output = f.cmd(&["home", "status", "--operation", id]);
+            let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(status["state"], "rolled_back");
+            assert_eq!(restarts(), 2);
+        }
     }
 }
 
