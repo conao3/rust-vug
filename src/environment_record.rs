@@ -47,6 +47,9 @@ pub struct LockArgs {
     /// Target user passed to configure(ctx) (default: this user).
     #[arg(long)]
     user: Option<String>,
+    /// Overlay registry checkout as ID=DIR (repeatable; one per declared overlay).
+    #[arg(long = "registry", value_name = "ID=DIR")]
+    registry: Vec<String>,
 }
 
 pub type Outputs = BTreeMap<String, BTreeMap<String, String>>;
@@ -54,7 +57,7 @@ pub type Outputs = BTreeMap<String, BTreeMap<String, String>>;
 const NIX_EXPRESSION: &str = r#"
 let
   request = builtins.fromJSON (builtins.getEnv "VUG_LOCK_REQUEST");
-  pkgs = import (builtins.fetchTarball "https://github.com/NixOS/nixpkgs/archive/${request.rev}.tar.gz") {
+  base = import (builtins.fetchTarball "https://github.com/NixOS/nixpkgs/archive/${request.rev}.tar.gz") {
     inherit (request) system;
     config = {
       allowUnfree = request.allow_unfree;
@@ -62,18 +65,53 @@ let
     };
     overlays = [ ];
   };
+  lib = base.lib;
+  recipe = pkgs: r:
+    let
+      src =
+        if r.source ? rev && r.source.rev != null then
+          builtins.fetchGit { url = lib.removePrefix "git+" r.source.url; inherit (r.source) rev; }
+        else
+          pkgs.fetchurl { inherit (r.source) url sha256; };
+      patches = map (p: builtins.path { inherit (p) path sha256; recursive = false; }) r.patches;
+    in
+    if r.recipe == "nix-package" then
+      (lib.attrByPath r.attr null base).overrideAttrs (old: {
+        inherit (r) version src;
+        patches = (old.patches or [ ]) ++ patches;
+      })
+    else
+      pkgs.stdenv.mkDerivation {
+        pname = lib.last r.attr;
+        inherit (r) version;
+        inherit src patches;
+        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+        buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+        dontConfigure = true;
+        dontBuild = true;
+        installPhase = "runHook preInstall; mkdir -p $out; cp -r . $out; runHook postInstall";
+      };
+  pkgs = base.appendOverlays [
+    (final: _: builtins.listToAttrs (map (r: { name = builtins.head r.attr; value = recipe final r; }) (request.overlay_packages or [ ])))
+  ];
+  redistributable = drv: builtins.all (l: l.redistributable or l.free or true) (lib.toList (drv.meta.license or [ ]));
 in
 builtins.mapAttrs (
   _: package:
   let
-    drv = builtins.foldl' (value: name: value.${name}) pkgs package.attr;
+    drv = lib.attrByPath package.attr null pkgs;
+    outputs = builtins.listToAttrs (
+      map (output: {
+        name = output;
+        value = if drv ? ${output} then drv.${output}.outPath else throw "missing output ${output}";
+      }) package.outputs
+    );
+    evaluated = builtins.tryEval (builtins.deepSeq outputs outputs);
   in
-  builtins.listToAttrs (
-    map (output: {
-      name = output;
-      value = drv.${output}.outPath;
-    }) package.outputs
-  )
+  if drv == null || !evaluated.success then
+    { ok = false; }
+  else
+    { ok = true; outputs = evaluated.value; redistributable = redistributable drv; }
 ) request.packages
 "#;
 
@@ -104,8 +142,8 @@ pub fn lock_command(args: &LockArgs) -> Output {
     let trust = Trust::load(&trust_path, uid).map_err(Failure::invalid)?;
     let (key_name, key) = signing_key(&args.signing_key, uid)?;
     let runtime = parse_runtime(&args.runtime)?;
-    refuse_overlays(&declaration)?;
-    let outputs = evaluate_outputs(&declaration)?;
+    let overlay_packages = overlay_packages(&declaration, &args.registry)?;
+    let (outputs, denied) = evaluate_outputs(&declaration, &overlay_packages)?;
     let origins = trust
         .candidates(
             &declaration.profile.id,
@@ -118,7 +156,7 @@ pub fn lock_command(args: &LockArgs) -> Output {
     let (text, lock) = generate(
         &declaration,
         &trust,
-        &outputs,
+        (&outputs, &denied),
         runtime,
         (&key_name, &key),
         &origins
@@ -127,6 +165,8 @@ pub fn lock_command(args: &LockArgs) -> Output {
             .collect::<Vec<_>>(),
         |index, path| cache.narinfo(&origins[index].1, path, limits),
     )?;
+    realise(&lock, &trust, &declaration.profile.id)?;
+    check_abi(&lock)?;
     write_atomic(&lock_path, &text)?;
     Ok((
         Some(json!({
@@ -185,19 +225,181 @@ fn parse_runtime(values: &[String]) -> Result<BTreeMap<String, Tool>, E> {
     Ok(runtime)
 }
 
-fn refuse_overlays(declaration: &Declaration) -> Result<(), E> {
-    if !declaration.overlays.is_empty()
-        || declaration.packages.values().any(|p| p.overlay.is_some())
+/// The overlay records of `declaration`, read from the `ID=DIR` registry checkouts.
+fn overlay_packages(declaration: &Declaration, registries: &[String]) -> Result<Vec<Value>, E> {
+    overlay_packages_with(declaration, registries, crate::registry::overlay_record)
+}
+
+type Patches = Vec<(PathBuf, String)>;
+
+fn overlay_packages_with(
+    declaration: &Declaration,
+    registries: &[String],
+    read: impl Fn(&Path, &str, &str, bool) -> Result<(Value, Patches), String>,
+) -> Result<Vec<Value>, E> {
+    let mut dirs = BTreeMap::new();
+    for value in registries {
+        let (id, dir) = value
+            .split_once('=')
+            .ok_or_else(|| Failure::invalid("--registry must be ID=DIR"))?;
+        if dirs
+            .insert(id.to_owned(), env::absolute(Path::new(dir))?)
+            .is_some()
+        {
+            return Err(Failure::invalid(format!("duplicate registry {id}")));
+        }
+    }
+    let mut records = Vec::new();
+    for (id, package) in &declaration.packages {
+        let Some(overlay_id) = &package.overlay else {
+            continue;
+        };
+        let overlay = declaration
+            .overlays
+            .iter()
+            .find(|o| &o.id == overlay_id)
+            .ok_or_else(|| Failure::invalid(format!("{id} names an undeclared overlay")))?;
+        let dir = dirs
+            .get(overlay_id)
+            .ok_or_else(|| Failure::invalid(format!("--registry {overlay_id}=DIR is required")))?;
+        if registry_digest(dir, &overlay.registry_rev)? != overlay.digest {
+            return Err(Failure::invalid(format!(
+                "registry {overlay_id} does not match its declared revision and digest"
+            )));
+        }
+        let (record, patches) = read(
+            dir,
+            package.record.as_deref().unwrap_or_default(),
+            package.version.as_deref().unwrap_or_default(),
+            overlay.visibility == crate::declaration::Visibility::Private,
+        )
+        .map_err(|e| Failure::invalid(format!("overlay record for {id}: {e}")))?;
+        let build = &record["build"];
+        if build["kind"] != "overlay"
+            || build["nix_system"] != declaration.profile.system.as_str()
+            || build["nixpkgs_rev"] != declaration.nixpkgs.rev.as_str()
+            || build["nix_attribute"] != json!(package.attr)
+            || build["outputs"] != json!(package.outputs)
+            || (build["visibility"] == "private"
+                && overlay.visibility != crate::declaration::Visibility::Private)
+            || package.attr.len() != 1
+        {
+            return Err(Failure::invalid(format!(
+                "overlay record for {id} does not match the declared package"
+            )));
+        }
+        records.push(json!({
+            "attr": package.attr,
+            "version": record["version"],
+            "recipe": build["recipe"],
+            "source": record["source"],
+            "patches": patches
+                .iter()
+                .map(|(path, sha256)| json!({"path": path, "sha256": sha256}))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    Ok(records)
+}
+
+/// SHA-256 over the RFC 8785 JSON map of every tracked file's SHA-256 in a
+/// clean checkout of `rev`.
+fn registry_digest(dir: &Path, rev: &str) -> Result<String, E> {
+    let git = |args: &[&str]| -> Result<Vec<u8>, E> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(Failure::io)?;
+        if !output.status.success() {
+            return Err(Failure::invalid(format!(
+                "git {} failed in a registry",
+                args[0]
+            )));
+        }
+        Ok(output.stdout)
+    };
+    if String::from_utf8_lossy(&git(&["rev-parse", "HEAD"])?).trim() != rev
+        || !git(&["status", "--porcelain", "--untracked-files=all"])?.is_empty()
     {
         return Err(Failure::invalid(
-            "record lock resolves nixpkgs attributes only; overlay packages are not supported",
+            "registry checkout is not the declared clean revision",
+        ));
+    }
+    let mut files = BTreeMap::new();
+    for name in git(&["ls-files", "-z"])?
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+    {
+        let name = String::from_utf8(name.to_vec()).map_err(Failure::invalid)?;
+        let bytes = std::fs::read(dir.join(&name)).map_err(Failure::io)?;
+        files.insert(name, vug::starlark::sha256(&bytes));
+    }
+    digest(&json!(files)).map_err(Failure::invalid)
+}
+
+/// Downloads the locked closure into the CI store without building anything.
+fn realise(lock: &Lock, trust: &Trust, profile: &str) -> Result<(), E> {
+    let missing: Vec<&String> = lock
+        .closure
+        .keys()
+        .filter(|p| std::fs::symlink_metadata(p).is_err())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let status = Command::new(format!("{}-store", host::nix()))
+        .args([
+            "--option", "max-jobs", "0", "--option", "builders", "", "--option", "fallback",
+            "false",
+        ])
+        .args([
+            "--option",
+            "substituters",
+            &trust.daemon_urls(profile).join(" "),
+        ])
+        .arg("--realise")
+        .args(&missing)
+        .stdout(Stdio::null())
+        .status()
+        .map_err(Failure::io)?;
+    if !status.success() {
+        return Err(Failure::unresolved(
+            "cache_missing",
+            "closure could not be substituted for the ABI check",
         ));
     }
     Ok(())
 }
 
-pub fn request(declaration: &Declaration) -> Value {
-    json!({
+fn check_abi(lock: &Lock) -> Result<(), E> {
+    let outputs: Vec<&str> = lock
+        .attributes
+        .values()
+        .flat_map(|a| a.outputs.values().map(|o| o.store_path.as_str()))
+        .collect();
+    let fhs: Vec<(String, &str)> = lock
+        .fhs_profiles
+        .values()
+        .flat_map(|p| p.runtime_x86_64.iter())
+        .map(|m| (format!("{}/{}", m.store_path, m.from), m.to.as_str()))
+        .collect();
+    let fhs: Vec<(&str, &str)> = fhs.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    crate::environment_abi::check(
+        &crate::environment_abi::Store {
+            root: PathBuf::from("/nix/store"),
+        },
+        &outputs,
+        &fhs,
+    )
+    .map_err(|e| Failure::invalid(format!("ABI check failed: {e}")))
+}
+
+pub fn request(declaration: &Declaration, overlay_packages: &[Value]) -> Value {
+    let mut request = json!({
         "rev": declaration.nixpkgs.rev,
         "system": declaration.profile.system,
         "allow_unfree": declaration.nixpkgs.allow_unfree,
@@ -207,12 +409,29 @@ pub fn request(declaration: &Declaration) -> Value {
             .iter()
             .map(|(id, p)| (id.clone(), json!({"attr": p.attr, "outputs": p.outputs})))
             .collect::<serde_json::Map<_, _>>(),
-    })
+    });
+    if !overlay_packages.is_empty() {
+        request["overlay_packages"] = json!(overlay_packages);
+    }
+    request
 }
 
-fn evaluate_outputs(declaration: &Declaration) -> Result<Outputs, E> {
+#[derive(serde::Deserialize)]
+struct Evaluated {
+    ok: bool,
+    #[serde(default)]
+    outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    redistributable: bool,
+}
+
+/// Output paths per package and the packages whose licenses deny redistribution.
+fn evaluate_outputs(
+    declaration: &Declaration,
+    overlay_packages: &[Value],
+) -> Result<(Outputs, BTreeSet<String>), E> {
     if declaration.packages.is_empty() {
-        return Ok(Outputs::new());
+        return Ok(Default::default());
     }
     let output = Command::new(host::nix())
         .args([
@@ -227,7 +446,10 @@ fn evaluate_outputs(declaration: &Declaration) -> Result<Outputs, E> {
             "--expr",
             NIX_EXPRESSION,
         ])
-        .env("VUG_LOCK_REQUEST", request(declaration).to_string())
+        .env(
+            "VUG_LOCK_REQUEST",
+            request(declaration, overlay_packages).to_string(),
+        )
         .env_remove("NIXPKGS_CONFIG")
         .env_remove("NIXPKGS_ALLOW_UNFREE")
         .env_remove("NIXPKGS_ALLOW_INSECURE")
@@ -243,8 +465,20 @@ fn evaluate_outputs(declaration: &Declaration) -> Result<Outputs, E> {
             output.status
         )));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| Failure::invalid(format!("invalid nix eval result: {e}")))
+    let evaluated: BTreeMap<String, Evaluated> = serde_json::from_slice(&output.stdout)
+        .map_err(|e| Failure::invalid(format!("invalid nix eval result: {e}")))?;
+    let mut outputs = Outputs::new();
+    let mut denied = BTreeSet::new();
+    for (id, result) in evaluated {
+        if !result.ok {
+            return Err(Failure::unresolved("evaluation_refused", &id));
+        }
+        if !result.redistributable {
+            denied.insert(id.clone());
+        }
+        outputs.insert(id, result.outputs);
+    }
+    Ok((outputs, denied))
 }
 
 type Keys = Vec<(String, ed25519_dalek::VerifyingKey)>;
@@ -254,7 +488,7 @@ type Keys = Vec<(String, ed25519_dalek::VerifyingKey)>;
 pub fn generate(
     declaration: &Declaration,
     trust: &Trust,
-    outputs: &Outputs,
+    (outputs, denied): (&Outputs, &BTreeSet<String>),
     runtime: BTreeMap<String, Tool>,
     (key_name, key): (&str, &SigningKey),
     origins: &[(String, Keys)],
@@ -262,6 +496,7 @@ pub fn generate(
 ) -> Result<(String, Lock), E> {
     let mut attributes = BTreeMap::new();
     let mut roots = BTreeSet::new();
+    let mut owners = BTreeMap::new();
     for (id, package) in &declaration.packages {
         let resolved = outputs
             .get(id)
@@ -270,6 +505,7 @@ pub fn generate(
         let mut locked = BTreeMap::new();
         for (output, path) in resolved {
             roots.insert(store_path(path).map_err(Failure::invalid)?);
+            owners.insert(path.clone(), id.as_str());
             locked.insert(
                 output.clone(),
                 crate::environment_lock::Output {
@@ -299,7 +535,18 @@ pub fn generate(
         if closure.len() >= limits.paths {
             return Err(Failure::invalid("closure exceeds path limit"));
         }
-        let (url, described) = resolve(&path, origins, &fetch)?;
+        let (url, described) = resolve(&path, origins, &fetch).map_err(|error| {
+            if error.code != "CACHE_MISSING" {
+                return error;
+            }
+            match owners.get(path.as_str()) {
+                Some(id) if denied.contains(*id) => {
+                    Failure::unresolved("redistribution_denied", id)
+                }
+                Some(id) => Failure::unresolved("not_built", id),
+                None => Failure::unresolved("cache_missing", path.as_str()),
+            }
+        })?;
         pending.extend(
             described
                 .object
@@ -395,7 +642,14 @@ fn resolve(
             }
         }
     }
-    Err(transport.map_or_else(|| Failure::missing(path.to_string()), Failure::transport))
+    Err(transport.map_or_else(
+        || Failure::missing(path.to_string()),
+        |message| {
+            let mut error = Failure::unresolved("unavailable_unknown", path.as_str());
+            error.message = format!("unavailable_unknown: {message}");
+            error
+        },
+    ))
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), E> {
@@ -487,6 +741,14 @@ mod tests {
     }
 
     fn run(signer: &SigningKey, skip: Option<&str>) -> Result<(String, Lock), E> {
+        run_denied(signer, skip, &BTreeSet::new())
+    }
+
+    fn run_denied(
+        signer: &SigningKey,
+        skip: Option<&str>,
+        denied: &BTreeSet<String>,
+    ) -> Result<(String, Lock), E> {
         let dir = tempfile::tempdir().unwrap();
         let trust = trust(dir.path());
         let declaration = declaration();
@@ -499,7 +761,7 @@ mod tests {
         generate(
             &declaration,
             &trust,
-            &outputs,
+            (&outputs, denied),
             runtime,
             ("fixture-lock", &key()),
             &origins,
@@ -537,7 +799,14 @@ mod tests {
         assert_eq!(run(&other, None).unwrap_err().code, "INVALID_INPUT");
         let missing = run(&key(), Some(B)).unwrap_err();
         assert_eq!(missing.code, "CACHE_MISSING");
-        assert_eq!(missing.detail["store_path"], B);
+        assert_eq!(missing.detail["classification"], "cache_missing");
+        assert_eq!(missing.detail["target"], B);
+        let root = run(&key(), Some(A)).unwrap_err();
+        assert_eq!(root.detail["classification"], "not_built");
+        assert_eq!(root.detail["target"], "glibc");
+        let unfree =
+            run_denied(&key(), Some(A), &BTreeSet::from(["glibc".to_owned()])).unwrap_err();
+        assert_eq!(unfree.detail["classification"], "redistribution_denied");
     }
 
     #[test]
@@ -553,7 +822,7 @@ mod tests {
         let error = generate(
             &declaration(),
             &trust,
-            &outputs,
+            (&outputs, &BTreeSet::new()),
             BTreeMap::new(),
             ("fixture-lock", &key()),
             &origins,
@@ -564,7 +833,7 @@ mod tests {
         let error = generate(
             &declaration(),
             &trust,
-            &Outputs::new(),
+            (&Outputs::new(), &BTreeSet::new()),
             parse_runtime(&[format!("vug={VUG}:bin/vug")]).unwrap(),
             ("fixture-lock", &key()),
             &origins,
@@ -584,10 +853,102 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    fn overlay_registry(dir: &Path) -> String {
+        let package = dir.join("packages/to/tool");
+        std::fs::create_dir_all(package.join("versions")).unwrap();
+        std::fs::write(
+            package.join("package.star"),
+            r#"PACKAGE = {"schema_version": 1, "name": "tool", "license": "MIT",
+           "upstream": {"sources": ["https://example.org/tool/"]}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("versions/1.0.star"),
+            r#"RECORD = {"schema_version": 1, "version": "1.0",
+  "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "build": {"kind": "overlay", "visibility": "private", "reason": "private", "recipe": "unpack-elf",
+            "overlay": "team", "nix_system": "x86_64-linux",
+            "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+            "nix_attribute": ["tool"], "outputs": ["out"]},
+  "patches": []}
+"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "fixture"]);
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(head.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn overlay_packages_resolve_through_the_pinned_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let rev = overlay_registry(dir.path());
+        let digest = registry_digest(dir.path(), &rev).unwrap();
+        let declare = |digest: &str| {
+            let mut value = serde_json::to_value(declaration()).unwrap();
+            value["overlays"] = json!([{"id": "team", "visibility": "private",
+                                        "registry_rev": rev, "digest": digest}]);
+            value["packages"]["tool"] = json!({"attr": ["tool"], "outputs": ["out"],
+                "overlay": "team", "record": "tool", "version": "1.0"});
+            Declaration::parse(value).unwrap()
+        };
+        let registry = [format!("team={}", dir.path().display())];
+        // The test binary cannot run the Starlark evaluator, so the record is
+        // read as `registry::overlay_record` would return it.
+        let read = |root: &Path, name: &str, version: &str, private: bool| {
+            assert!(root.join("packages/to/tool/versions/1.0.star").exists() && private);
+            assert_eq!((name, version), ("tool", "1.0"));
+            Ok((
+                json!({"version": "1.0",
+                       "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "a".repeat(64)},
+                       "build": {"kind": "overlay", "visibility": "private", "recipe": "unpack-elf",
+                                 "nix_system": "x86_64-linux",
+                                 "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+                                 "nix_attribute": ["tool"], "outputs": ["out"]}}),
+                vec![(
+                    root.join("packages/to/tool/patches/fix.patch"),
+                    "b".repeat(64),
+                )],
+            ))
+        };
+        let overlay_packages = |d: &Declaration, r: &[String]| overlay_packages_with(d, r, read);
+        let records = overlay_packages(&declare(&digest), &registry).unwrap();
+        assert_eq!(records[0]["patches"][0]["sha256"], "b".repeat(64));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["recipe"], "unpack-elf");
+        assert_eq!(
+            records[0]["source"]["url"],
+            "https://example.org/tool/tool-1.0.tar.gz"
+        );
+        assert!(overlay_packages(&declare(&"0".repeat(64)), &registry).is_err());
+        assert!(overlay_packages(&declare(&digest), &[]).is_err());
+        std::fs::write(dir.path().join("stray"), "x").unwrap();
+        assert!(registry_digest(dir.path(), &rev).is_err());
+    }
+
     #[test]
     fn evaluation_request_carries_only_declared_inputs() {
         assert_eq!(
-            request(&declaration()),
+            request(&declaration(), &[]),
             json!({"rev": "0123456789abcdef0123456789abcdef01234567",
                    "system": "x86_64-linux", "allow_unfree": false,
                    "permitted_insecure": [],

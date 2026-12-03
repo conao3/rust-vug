@@ -174,6 +174,7 @@ fn read_record(
     package: &Path,
     path: &Path,
     metadata: &Package,
+    private_ok: bool,
 ) -> Result<Record, String> {
     let name = path
         .file_stem()
@@ -220,8 +221,7 @@ fn read_record(
                 .ok_or("overlay must declare a fixed source")?;
             let url = source_url(&source.url).ok_or("invalid source URL")?;
             check(
-                *visibility == Visibility::Public
-                    && *reason != Reason::Private
+                (private_ok || (*visibility == Visibility::Public && *reason != Reason::Private))
                     && identifier(overlay),
                 || "public registry cannot contain private records or invalid overlay IDs".into(),
             )?;
@@ -327,7 +327,7 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
                         .push(format!("{}: expected .star record", path.display()));
                     continue;
                 }
-                match read_record(root, package, &path, &metadata) {
+                match read_record(root, package, &path, &metadata, false) {
                     Ok(record) => {
                         report.versions += 1;
                         report.evaluated.insert(
@@ -360,6 +360,42 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The validated record `name`@`version` of an overlay registry checkout,
+/// with the absolute path of each declared patch.
+pub fn overlay_record(
+    root: &Path,
+    name: &str,
+    version: &str,
+    private_ok: bool,
+) -> Result<(serde_json::Value, Vec<(PathBuf, String)>), String> {
+    check(
+        model::valid_name(name) && model::valid_version(version),
+        || "invalid overlay record name or version".into(),
+    )?;
+    let path = PathBuf::from(model::version_path(name, version));
+    let package = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("invalid record path")?
+        .to_owned();
+    let metadata = read_package(root, &package)?;
+    let record = read_record(root, &package, &path, &metadata, private_ok)?;
+    let patches = record
+        .patches
+        .iter()
+        .map(|p| {
+            (
+                root.join(&package).join("patches").join(&p.file),
+                p.sha256.clone(),
+            )
+        })
+        .collect();
+    Ok((
+        serde_json::to_value(&record).map_err(|e| e.to_string())?,
+        patches,
+    ))
 }
 
 pub fn check_tree(root: &Path) -> Report {

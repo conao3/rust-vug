@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -119,15 +118,6 @@ fn decrypt(
         .ok_or_else(|| Failure::invalid("credentials require sops_age_key_file in trust.toml"))?;
     let key = open_owned(key_file, host.uid, 0o077, LIMIT).map_err(Failure::invalid)?;
     let secret = &manifest.declaration.secrets[id];
-    let mut selection = String::new();
-    for segment in &secret.key {
-        write!(
-            selection,
-            "[{}]",
-            serde_json::to_string(segment).map_err(Failure::invalid)?
-        )
-        .unwrap();
-    }
     let executable = tool(&manifest.lock, "sops");
     let sandboxed = manifest.declaration.profile.store_backend == Backend::VugOwned && !mounted;
     let mut command = if sandboxed {
@@ -142,7 +132,7 @@ fn decrypt(
         command.env("PATH", path);
     }
     let mut child = command
-        .args(["decrypt", "--input-type", "yaml", "--extract", &selection])
+        .args(["decrypt", "--input-type", "yaml", "--output-type", "json"])
         .arg(dir.join("encrypted").join(format!("{id}.yaml")))
         .env("SOPS_AGE_KEY_FILE", "/dev/stdin")
         .stdin(Stdio::from(key))
@@ -169,7 +159,32 @@ fn decrypt(
             "SOPS could not decrypt credential {id}"
         )));
     }
-    Ok(output)
+    select_scalar(&output, &secret.key)
+        .map_err(|e| Failure::invalid(format!("credential {id}: {e}")))
+}
+
+/// The UTF-8 text of the scalar at `key` in a decrypted SOPS document.
+fn select_scalar(document: &[u8], key: &[String]) -> Result<Vec<u8>, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(document).map_err(|_| "SOPS output is not a document")?;
+    for segment in key {
+        value = match value {
+            serde_json::Value::Object(mut map) => map.remove(segment),
+            serde_json::Value::Array(mut items) => segment
+                .parse::<usize>()
+                .ok()
+                .filter(|i| *i < items.len())
+                .map(|i| items.swap_remove(i)),
+            _ => None,
+        }
+        .ok_or("key is not present")?;
+    }
+    match value {
+        serde_json::Value::String(text) => Ok(text.into_bytes()),
+        serde_json::Value::Number(n) => Ok(n.to_string().into_bytes()),
+        serde_json::Value::Bool(b) => Ok(b.to_string().into_bytes()),
+        _ => Err("value is not a UTF-8 scalar".into()),
+    }
 }
 
 pub fn preflight(host: &Host, trust: &Trust, manifest: &Manifest, n: u64) -> Result<(), E> {
@@ -222,4 +237,33 @@ pub fn collect(host: &Host, profile: &str, n: u64) -> Result<(), E> {
         std::fs::remove_dir_all(path).map_err(Failure::io)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::select_scalar;
+
+    #[test]
+    fn credentials_must_be_scalars() {
+        let doc = br#"{"db":{"password":"p\u00e4ss","port":5432,"tls":true,"opts":{"a":1},"list":["x"],"none":null}}"#;
+        let key = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            select_scalar(doc, &key(&["db", "password"])).unwrap(),
+            "p\u{e4}ss".as_bytes()
+        );
+        assert_eq!(select_scalar(doc, &key(&["db", "port"])).unwrap(), b"5432");
+        assert_eq!(
+            select_scalar(doc, &key(&["db", "list", "0"])).unwrap(),
+            b"x"
+        );
+        for bad in [
+            &["db", "opts"][..],
+            &["db", "list"],
+            &["db", "none"],
+            &["db", "missing"],
+        ] {
+            assert!(select_scalar(doc, &key(bad)).is_err());
+        }
+        assert!(select_scalar(b"\xff", &key(&["a"])).is_err());
+    }
 }

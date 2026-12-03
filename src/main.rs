@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod environment;
 #[cfg(target_os = "linux")]
+mod environment_abi;
+#[cfg(target_os = "linux")]
 mod environment_cli;
 #[cfg(target_os = "linux")]
 mod environment_credentials;

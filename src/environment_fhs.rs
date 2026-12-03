@@ -38,6 +38,8 @@ pub struct Sandbox<'a> {
     pub store: Vec<(PathBuf, PathBuf)>,
     /// Host source and `usr/...` destination of each locked FHS mapping.
     pub mappings: Vec<(PathBuf, String)>,
+    /// Host path and store path of each locked closure entry a mapping may resolve into.
+    pub roots: Vec<(PathBuf, PathBuf)>,
     /// Additional read-only binds at their own paths (generation, local executable).
     pub extra: Vec<PathBuf>,
     pub binds: &'a [String],
@@ -45,6 +47,67 @@ pub struct Sandbox<'a> {
     pub home: PathBuf,
     pub uid: u32,
     pub path: OsString,
+}
+
+/// Resolves symlinks in `source` the way the namespace would see them and
+/// fails if any step leaves the locked store paths in `roots`.
+fn resolve(source: &Path, roots: &[(PathBuf, PathBuf)]) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let (root, _) = roots
+        .iter()
+        .find(|(actual, _)| source.starts_with(actual))
+        .ok_or("source is outside the locked store paths")?;
+    let mut current = root.clone();
+    let mut pending: Vec<OsString> = source
+        .strip_prefix(root)
+        .unwrap()
+        .components()
+        .rev()
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut hops = 0;
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                if roots.iter().any(|(actual, _)| *actual == current) {
+                    return Err("symlink escapes its store path".into());
+                }
+                current.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let next = current.join(&part);
+        let metadata =
+            fs::symlink_metadata(&next).map_err(|e| format!("{}: {e}", next.display()))?;
+        if !metadata.file_type().is_symlink() {
+            current = next;
+            continue;
+        }
+        hops += 1;
+        if hops > 40 {
+            return Err("too many symlinks".into());
+        }
+        let target = fs::read_link(&next).map_err(|e| e.to_string())?;
+        let rest = if target.is_absolute() {
+            let (actual, logical) = roots
+                .iter()
+                .find(|(_, logical)| target.starts_with(logical))
+                .ok_or_else(|| {
+                    format!(
+                        "symlink to {} leaves the locked store paths",
+                        target.display()
+                    )
+                })?;
+            current = actual.clone();
+            target.strip_prefix(logical).unwrap().to_owned()
+        } else {
+            target
+        };
+        pending.extend(rest.components().rev().map(|c| c.as_os_str().to_owned()));
+    }
+    Ok(current)
 }
 
 /// The bubblewrap invocation up to (not including) `--` and the program.
@@ -80,7 +143,9 @@ pub fn command(
                 "FHS mapping source for {to} is missing"
             )));
         }
-        push(&[&"--ro-bind", source, &Path::new("/").join(to)]);
+        let resolved = resolve(source, &sandbox.roots)
+            .map_err(|e| Failure::preconditions(format!("FHS mapping for {to}: {e}")))?;
+        push(&[&"--ro-bind", &resolved, &Path::new("/").join(to)]);
     }
     for (link, target) in [
         ("/lib64", "usr/lib64"),
@@ -107,6 +172,11 @@ pub fn command(
     for bind in sandbox.binds {
         match bind.as_str() {
             "project-ro" | "project-rw" => {
+                if sandbox.project == Path::new("/") || sandbox.home.starts_with(&sandbox.project) {
+                    return Err(Failure::invalid(format!(
+                        "{bind} must not expose / or the whole home directory"
+                    )));
+                }
                 let kind = if bind == "project-rw" {
                     "--bind"
                 } else {
@@ -392,6 +462,7 @@ mod tests {
                 .iter()
                 .map(|(from, to)| (store.join(from), to.clone()))
                 .collect(),
+            roots: vec![(store.to_owned(), store.to_owned())],
             extra: vec![],
             binds,
             project: store.to_owned(),
@@ -571,10 +642,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mapping_symlinks_stay_in_locked_store_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(a.join("lib")).unwrap();
+        fs::create_dir_all(b.join("lib")).unwrap();
+        fs::write(b.join("lib/libx.so"), "x").unwrap();
+        std::os::unix::fs::symlink("lib", a.join("lib64")).unwrap();
+        std::os::unix::fs::symlink("/nix/store/b-out/lib/libx.so", a.join("lib/libx.so")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", a.join("lib/passwd")).unwrap();
+        std::os::unix::fs::symlink("../../b/lib/libx.so", a.join("lib/up")).unwrap();
+        let roots = vec![
+            (a.clone(), PathBuf::from("/nix/store/a-out")),
+            (b.clone(), PathBuf::from("/nix/store/b-out")),
+        ];
+        assert_eq!(
+            resolve(&a.join("lib64/libx.so"), &roots).unwrap(),
+            b.join("lib/libx.so")
+        );
+        assert!(
+            resolve(&a.join("lib/passwd"), &roots)
+                .unwrap_err()
+                .contains("leaves")
+        );
+        assert!(
+            resolve(&a.join("lib/up"), &roots)
+                .unwrap_err()
+                .contains("escapes")
+        );
+        assert!(resolve(Path::new("/etc/passwd"), &roots).is_err());
+    }
+
+    #[test]
+    fn project_binds_reject_root_and_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let ro = vec!["project-ro".to_owned()];
+        let mut base = sandbox(dir.path(), &[], &ro);
+        for project in [
+            PathBuf::from("/"),
+            base.home.clone(),
+            PathBuf::from("/home"),
+        ] {
+            base.project = project;
+            assert!(
+                command_error(&base, &|_| None)
+                    .message
+                    .contains("whole home")
+            );
+        }
+    }
+
     fn sandbox_with<'a>(base: &Sandbox, binds: &'a [String]) -> Sandbox<'a> {
         Sandbox {
             store: base.store.clone(),
             mappings: base.mappings.clone(),
+            roots: base.roots.clone(),
             extra: base.extra.clone(),
             binds,
             project: base.project.clone(),

@@ -47,7 +47,10 @@ Planning and applying check that the declaration matches the local host.
 | `vug home run --command NAME -- ARGS` | Run a named command from the active declaration. |
 
 Apply and recovery require a working systemd user manager, `Linger=yes`,
-and a vug executable installed at an immutable Nix store path. The worker
+and an immutable vug executable: a Nix store path, or (for the static
+release on a host without Nix) a regular file owned by root or the user whose
+file and ancestor directories are not writable by group, others, or another
+user. The worker
 is started as a transient user service, not as an SSH child process. Its
 status and journal live under `${XDG_STATE_HOME:-~/.local/state}/vug`.
 The private store under `${XDG_DATA_HOME:-~/.local/share}/vug/nix-store`
@@ -56,8 +59,14 @@ when selecting a different state directory; GC refuses to prune a store
 whose state directory it cannot verify.
 Neither an unowned path with a `.backup` sibling nor a path with another
 owner is replaced. Managed user units do not override units from another
-owner. `tmux-server.service` is protected even when not named in trust
-configuration. After an uncertain unit job, inspect the operation and the
+owner; a path counts as Home Manager's when it, or a file or link above it,
+is placed by the profile's generation or one named by the
+`home-manager-<user>.service` unit or its drop-ins. `tmux-server.service` is
+protected even when not named in trust configuration. A planned unit may not
+reach a protected unit through any chain of `PartOf`, `BindsTo`, `Requires`,
+`Wants`, `Conflicts`, trigger or propagation links, active or not (targets
+and slices are checked but not followed; cycles end the walk); the chain is
+recorded in the plan's preconditions and walked again just before the job. After an uncertain unit job, inspect the operation and the
 user manager before attempting recovery.
 
 For a unit with `restart_policy = "next-login"`, the active definition stays
@@ -69,7 +78,8 @@ never activated by the login service. Linger alone is not a login.
 
 For unit credentials, list declaration secret IDs in the unit's
 `credentials` array. Each secret names an encrypted YAML input relative
-to the declaration and a `key` path into the document. Include SOPS as a
+to the declaration and a `key` path into the document; the selected value must be a string,
+number or boolean. Include SOPS as a
 fixed `runtime.sops` in the signed lock, and set `sops_age_key_file` in
 `trust.toml` to an absolute path to a private, UID-owned age key file.
 Vug retains the encrypted inputs with the generation, checks decryption
@@ -88,8 +98,31 @@ reachable from the outputs and fixed runtimes. `KEY` is a Nix secret key
 file (`NAME:BASE64`) private to the user; its public half must be listed
 under `lock_keys`. The lock is serialized, signed over
 `vug.lock/v1\n<lock_digest>`, revalidated, and only then renamed over the
-existing lock. The same inputs give a byte-identical lock. Packages from
-registry overlays are not resolved yet.
+existing lock. The same inputs give a byte-identical lock.
+
+A package with `overlay` is read from the registry checkout passed as
+`--registry ID=DIR`: the checkout must be clean at the overlay's
+`registry_rev`, and `digest` is the SHA-256 of the RFC 8785 JSON object that
+maps every tracked file to its SHA-256. The record
+`packages/<shard>/<record>/versions/<version>.star` must match the package's
+system, nixpkgs revision, attribute (one name) and outputs; its recipe
+(`nix-package` overrides the nixpkgs package's source and patches,
+`unpack-elf` unpacks the source and patches its ELF files) is applied as a
+nixpkgs overlay, and its outputs are resolved from the same caches.
+
+Before writing, the closure is substituted into the CI store (no builds) and
+every ELF file under `bin/` and `libexec/` of each locked output is checked as
+one process: following `PT_INTERP`, `DT_NEEDED` and `RPATH`/`RUNPATH`, each
+SONAME must come from a single store path. The libraries an FHS profile maps
+under `usr/lib*` must likewise provide each SONAME from one store path.
+
+A target that cannot be locked fails with `detail.classification`:
+`evaluation_refused` (evaluation threw, for example an unfree or insecure
+package that is not permitted), `not_built` (a package output is in no
+trusted cache), `redistribution_denied` (as `not_built`, for a package whose
+license does not allow redistribution), `cache_missing` (a closure reference
+is in no trusted cache; code `CACHE_MISSING`), or `unavailable_unknown` (a
+cache could not be reached).
 
 ## Command-scoped FHS
 
@@ -106,13 +139,21 @@ cleared except for terminal and locale variables; `PATH` is the
 generation's `bin`, `/usr/bin` and `/bin`. Commands without `fhs_profile`
 run on the host as before.
 
+Before any command starts, `home run` and `home dev` revalidate the
+generation's lock (`declaration_digest`, `lock_digest`, `lock_signature`)
+against `trust.toml`; with `vug-owned` they also rehash every locked store
+path against its `nar_hash`. A `local_executable` must match its SHA-256 and
+be an ELF program. A mapping whose `from` resolves, through links, outside
+the locked store paths is refused. Normal `vug-owned` runs keep the host's
+`/nix/var/nix/daemon-socket` visible.
+
 Each `bind` entry adds one host resource and its variable, after checking
 that it is a socket (user sockets must belong to the user and not be
 links):
 
 | Bind | Host resource |
 | --- | --- |
-| `project-ro`, `project-rw` | The declaration directory, read-only or writable; the working directory. |
+| `project-ro`, `project-rw` | The declaration directory, read-only or writable; the working directory. Refused when it is `/` or contains `HOME`. |
 | `x11` | `/tmp/.X11-unix/X<n>` for a local `DISPLAY`, and a private `XAUTHORITY`. |
 | `wayland` | `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`. |
 | `dbus` | The session bus `unix:path=` socket (default `$XDG_RUNTIME_DIR/bus`). |

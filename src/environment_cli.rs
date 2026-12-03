@@ -16,6 +16,7 @@ use crate::environment::{self as env, Checked, E, Failure, Host};
 use crate::environment_fhs as fhs;
 use crate::environment_files::private_dir;
 use crate::environment_host as host;
+use crate::environment_lock::{Lock, Trust};
 use crate::environment_operation as operation;
 
 #[derive(Subcommand)]
@@ -173,6 +174,12 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
         }
         let lease = lease(&generation)?;
         lease.lock_shared().map_err(Failure::io)?;
+        let trust = Trust::load(&host.trust, host.uid).map_err(Failure::invalid)?;
+        manifest
+            .lock
+            .clone()
+            .validate(&manifest.declaration, &trust)
+            .map_err(|e| Failure::preconditions(format!("applied lock rejected: {e}")))?;
         (generation, manifest, lease)
     };
     let backend = manifest.declaration.profile.store_backend;
@@ -206,6 +213,9 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
             if &sha256(&bytes) != expected {
                 return Err(Failure::invalid("local executable digest mismatch"));
             }
+            if !elf_executable(&bytes) {
+                return Err(Failure::invalid("local executable is not an ELF program"));
+            }
             let mut local = tempfile::NamedTempFile::new().map_err(Failure::io)?;
             use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
             local.write_all(&bytes).map_err(Failure::io)?;
@@ -223,6 +233,9 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
     } else {
         std::env::var_os("SHELL").unwrap_or_else(|| OsString::from("/bin/sh"))
     };
+    if backend != Backend::NixDaemon {
+        verify_used(host, &manifest.lock)?;
+    }
     let rest = if name.is_some() || argv.is_empty() {
         argv
     } else {
@@ -273,9 +286,19 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
             PathBuf::from("/bin"),
         ])
         .map_err(Failure::io)?;
+        let roots = manifest
+            .lock
+            .closure
+            .keys()
+            .map(|path| {
+                let logical = PathBuf::from(path);
+                (operation::actual_store(host, backend, &logical), logical)
+            })
+            .collect();
         let sandbox = fhs::Sandbox {
             store,
             mappings,
+            roots,
             extra: std::iter::once(generation.clone())
                 .chain(held_local.as_ref().map(|p| p.to_path_buf()))
                 .collect(),
@@ -305,6 +328,33 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
     Ok(host::unix_exit(status))
 }
 
+/// An ELF executable or shared object; scripts and other formats are refused.
+fn elf_executable(bytes: &[u8]) -> bool {
+    bytes.len() >= 64
+        && bytes.starts_with(b"\x7fELF")
+        && matches!(bytes[4], 1 | 2)
+        && matches!(bytes[5], 1 | 2)
+        && bytes[6] == 1
+        && {
+            let kind = if bytes[5] == 1 {
+                u16::from_le_bytes([bytes[16], bytes[17]])
+            } else {
+                u16::from_be_bytes([bytes[16], bytes[17]])
+            };
+            matches!(kind, 2 | 3)
+        }
+}
+
+/// Re-hashes every private-store path a run can reach before it starts.
+fn verify_used(host: &Host, lock: &Lock) -> Result<(), E> {
+    for (path, entry) in &lock.closure {
+        let actual = operation::actual_store(host, Backend::VugOwned, Path::new(path));
+        vug::nix_cache::verify_installed(&actual, &entry.nar_hash, entry.nar_size)
+            .map_err(Failure::preconditions)?;
+    }
+    Ok(())
+}
+
 pub fn mount_command(host: &Host, manifest: &env::Manifest) -> Result<Command, E> {
     let bwrap = host::bwrap()?;
     let mut command = Command::new(bwrap);
@@ -318,6 +368,9 @@ pub fn mount_command(host: &Host, manifest: &env::Manifest) -> Result<Command, E
         "/nix",
         "--dir",
         "/nix/store",
+        "--bind-try",
+        "/nix/var/nix/daemon-socket",
+        "/nix/var/nix/daemon-socket",
     ]);
     for path in manifest.lock.closure.keys() {
         command
@@ -369,6 +422,18 @@ pub fn doctor_command(args: &DoctorArgs) -> Output {
             Ok(Some(n)) => diagnostic(
                 env::manifest(&host, id, n)
                     .and_then(|manifest| operation::verify_roots(&host, id, n, &manifest))
+                    .and_then(|()| {
+                        if checked.declaration.profile.store_backend == Backend::NixDaemon {
+                            operation::verify_daemon_roots(
+                                &host,
+                                id,
+                                n,
+                                Path::new("/nix/var/nix/gcroots/auto"),
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .as_ref()
                     .map(|_| ()),
             ),
@@ -540,4 +605,21 @@ pub fn gc_command(args: &GcArgs) -> Output {
         ),
         0,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elf_executable;
+
+    #[test]
+    fn local_executables_must_be_elf() {
+        let own = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert!(elf_executable(&own));
+        assert!(!elf_executable(b"#!/bin/sh\necho hi\n"));
+        let mut object = own[..64].to_vec();
+        object[16] = 1;
+        object[17] = 0;
+        assert!(!elf_executable(&object));
+        assert!(!elf_executable(&own[..32]));
+    }
 }

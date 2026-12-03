@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -358,13 +358,15 @@ pub fn plan(
                 return Err(Failure::invalid(format!("pending job for {name}")));
             }
             related(
-                host,
                 &state,
                 name,
                 action,
                 trust,
-                prior.and_then(|u| u.credential_unit.as_ref()),
+                prior
+                    .and_then(|u| u.credential_unit.as_ref())
+                    .map(|unit| (host, unit)),
                 &mut seen,
+                &UnitState::fetch,
             )?;
         }
         let observe_activity = matches!(action, "reload" | "restart" | "stop" | "start");
@@ -507,6 +509,36 @@ fn unit_fields(state: &UnitState, activity: bool) -> Value {
     json!({"definition":fields, "owner":unit_owner(state)})
 }
 
+/// Relations along which a job on one unit can reach another unit.
+const COUPLING: [&str; 13] = [
+    "PartOf",
+    "ConsistsOf",
+    "BindsTo",
+    "BoundBy",
+    "Requires",
+    "RequiredBy",
+    "Wants",
+    "Conflicts",
+    "ConflictedBy",
+    "Triggers",
+    "TriggeredBy",
+    "PropagatesStopTo",
+    "PropagatesReloadTo",
+];
+const MAX_RELATED: usize = 256;
+/// The dependency fields a unit's own definition sets; the reverse fields
+/// also change when other units (such as a worker) join a dependency.
+const FORWARD: [&str; 8] = [
+    "PartOf",
+    "BindsTo",
+    "Requires",
+    "Wants",
+    "Conflicts",
+    "Triggers",
+    "PropagatesStopTo",
+    "PropagatesReloadTo",
+];
+
 fn related_fields(state: &UnitState) -> Value {
     // Other users of a dependency (such as a worker joining app.slice) are not in scope.
     let definition = [
@@ -518,8 +550,17 @@ fn related_fields(state: &UnitState) -> Value {
         "DropInPaths",
         "NeedDaemonReload",
     ]
-    .map(|key| (key, state.get(key)))
+    .map(|key| (key, state.get(key).to_owned()))
     .into_iter()
+    .chain(FORWARD.map(|key| {
+        let names = state
+            .get(key)
+            .split_ascii_whitespace()
+            .filter(|n| !n.starts_with("vug-apply-"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (key, names)
+    }))
     .collect::<BTreeMap<_, _>>();
     json!({"definition":definition, "owner":unit_owner(state)})
 }
@@ -541,13 +582,13 @@ fn unit_owner(state: &UnitState) -> &'static str {
 }
 
 fn related(
-    host: &Host,
     state: &UnitState,
     name: &str,
     action: &str,
     trust: &crate::environment_lock::Trust,
-    support: Option<&CredentialUnit>,
+    support: Option<(&Host, &CredentialUnit)>,
     seen: &mut BTreeMap<String, Value>,
+    fetch: &dyn Fn(&str) -> Result<UnitState, E>,
 ) -> Result<(), E> {
     if !state.get("Conflicts").is_empty() || !state.get("ConflictedBy").is_empty() {
         let conflicts = state
@@ -556,7 +597,7 @@ fn related(
             .chain(state.get("ConflictedBy").split_ascii_whitespace())
             .filter(|name| *name != "shutdown.target");
         for target in conflicts {
-            if UnitState::fetch(target)?.active()? {
+            if fetch(target)?.active()? {
                 return Err(Failure::invalid(format!(
                     "{action} for {name} would affect {target}"
                 )));
@@ -583,39 +624,72 @@ fn related(
             "{action} for {name} may propagate to {target}"
         )));
     }
-    for target in state.related(name) {
+    let direct = state.related(name);
+    let mut visited = BTreeSet::from([name.to_owned()]);
+    let mut queue: VecDeque<(String, bool)> = direct.into_iter().map(|t| (t, true)).collect();
+    while let Some((target, first)) = queue.pop_front() {
+        if target == "shutdown.target" || !visited.insert(target.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_RELATED {
+            return Err(Failure::invalid(format!(
+                "{name} is coupled to more than {MAX_RELATED} units"
+            )));
+        }
         if target.starts_with("vug-apply-") {
+            // A worker that only shares a dependency with this unit is outside its scope.
+            if !first {
+                continue;
+            }
             return Err(Failure::invalid(format!(
                 "{name} explicitly references a transient worker"
             )));
         }
-        let dependency = UnitState::fetch(&target)?;
-        if let Some(support) = support.filter(|unit| unit.name == target) {
+        let dependency = fetch(&target)?;
+        if let Some((host, support)) = support.filter(|(_, unit)| unit.name == target) {
             check_credential_unit(host, &dependency, support)?;
             seen.entry(target)
                 .or_insert_with(|| unit_fields(&dependency, false));
             continue;
         }
         let observer = format!(" {target} ");
-        if ["Requires", "Wants", "BindsTo"]
-            .iter()
-            .any(|k| format!(" {} ", state.get(k)).contains(&observer))
+        if first
+            && ["Requires", "Wants", "BindsTo"]
+                .iter()
+                .any(|k| format!(" {} ", state.get(k)).contains(&observer))
             && !dependency.active()?
-            && target != "shutdown.target"
         {
             return Err(Failure::invalid(format!(
                 "{name} would start dependency {target}"
             )));
         }
-        if trust.protected_units.binary_search(&target).is_ok() || target == "tmux-server.service" {
+        if protected(trust, &target) {
             return Err(Failure::invalid(format!(
                 "{name} is coupled to protected unit {target}"
             )));
+        }
+        // Targets and slices group unrelated units; a coupling through one is checked there.
+        if !target.ends_with(".target") && !target.ends_with(".slice") {
+            for next in COUPLING
+                .iter()
+                .flat_map(|f| dependency.get(f).split_ascii_whitespace())
+                .filter(|n| !visited.contains(*n))
+            {
+                queue.push_back((next.to_owned(), false));
+            }
         }
         seen.entry(target)
             .or_insert_with(|| related_fields(&dependency));
     }
     Ok(())
+}
+
+fn protected(trust: &crate::environment_lock::Trust, unit: &str) -> bool {
+    trust
+        .protected_units
+        .binary_search(&unit.to_owned())
+        .is_ok()
+        || unit == "tmux-server.service"
 }
 
 pub fn run_job(
@@ -653,16 +727,117 @@ pub fn run_job(
             ));
         }
         related(
-            host_state,
             &state,
             &plan.name,
             action,
             trust,
-            plan.credential_unit.as_ref(),
+            plan.credential_unit.as_ref().map(|unit| (host_state, unit)),
             &mut BTreeMap::new(),
+            &UnitState::fetch,
         )?;
         host::systemctl(&["--job-mode=fail", action, "--", &plan.name])
             .map_err(|error| Failure::unit_job(error.message))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(fields: &[(&str, &str)]) -> UnitState {
+        let mut map: BTreeMap<String, String> =
+            [("LoadState", "loaded"), ("ActiveState", "active")]
+                .into_iter()
+                .chain(fields.iter().copied())
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+        map.entry("Id".to_owned()).or_default();
+        UnitState { fields: map }
+    }
+
+    fn trust(protected: &[&str]) -> crate::environment_lock::Trust {
+        toml::from_str(&format!(
+            "schema_version = 1\nlock_keys = {{}}\nsubstituters = {{}}\nprotected_units = {protected:?}\n"
+        ))
+        .unwrap()
+    }
+
+    fn check(
+        graph: &BTreeMap<&str, UnitState>,
+        root: &str,
+        protected: &[&str],
+    ) -> Result<BTreeMap<String, Value>, E> {
+        let mut seen = BTreeMap::new();
+        let fetch = |name: &str| {
+            graph
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Failure::io(format!("no unit {name}")))
+        };
+        related(
+            &graph[root],
+            root,
+            "restart",
+            &trust(protected),
+            None,
+            &mut seen,
+            &fetch,
+        )?;
+        Ok(seen)
+    }
+
+    #[test]
+    fn protected_unit_reached_through_several_hops_is_rejected() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Wants", "a.service")])),
+            (
+                "a.service",
+                unit(&[("BindsTo", "b.service"), ("Requires", "app.service")]),
+            ),
+            ("b.service", unit(&[("PartOf", "screen.service")])),
+            ("screen.service", unit(&[])),
+        ]);
+        let error = check(&graph, "app.service", &["screen.service"]).unwrap_err();
+        assert!(
+            error.message.contains("protected unit screen.service"),
+            "{}",
+            error.message
+        );
+        assert!(check(&graph, "app.service", &[]).is_ok());
+    }
+
+    #[test]
+    fn dependency_cycles_terminate_and_are_recorded() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Wants", "a.service")])),
+            ("a.service", unit(&[("Requires", "b.service")])),
+            (
+                "b.service",
+                unit(&[("Requires", "a.service"), ("Conflicts", "app.service")]),
+            ),
+        ]);
+        let seen = check(&graph, "app.service", &[]).unwrap();
+        assert_eq!(seen.keys().collect::<Vec<_>>(), ["a.service", "b.service"]);
+        assert_eq!(seen["b.service"]["definition"]["Requires"], "a.service");
+    }
+
+    #[test]
+    fn targets_are_checked_but_not_traversed() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("WantedBy", "default.target")])),
+            (
+                "default.target",
+                unit(&[("Wants", "tmux-server.service app.service")]),
+            ),
+            ("tmux-server.service", unit(&[])),
+        ]);
+        assert!(check(&graph, "app.service", &[]).is_ok());
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("PartOf", "session.target")])),
+            ("session.target", unit(&[])),
+        ]);
+        let error = check(&graph, "app.service", &["session.target"]).unwrap_err();
+        assert!(error.message.contains("session.target"));
+    }
 }
