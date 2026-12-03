@@ -1,0 +1,668 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use vug::declaration::{Backend, RestartPolicy, unit_name};
+
+use crate::environment::{Checked, E, Failure, Host};
+use crate::environment_files::{Leaf, Snapshot, snapshot};
+use crate::environment_host::{self as host, UnitState};
+
+const SYSTEMD_DIR: &str = ".config/systemd/user";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedUnit {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub config: String,
+    pub start: Vec<String>,
+    pub reload: Vec<String>,
+    #[serde(default)]
+    pub credentials: Vec<String>,
+    #[serde(default)]
+    pub credential_unit: Option<CredentialUnit>,
+    #[serde(default)]
+    pub credential_digest: Option<String>,
+    pub policy: RestartPolicy,
+    pub protected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialUnit {
+    pub name: String,
+    pub path: PathBuf,
+    pub config: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitPlan {
+    pub name: String,
+    pub owner: String,
+    pub action: String,
+    pub protected: bool,
+    pub guard: String,
+    pub active_state: String,
+    pub before: Snapshot,
+    pub after: Leaf,
+    pub invocation: String,
+    #[serde(default)]
+    pub credential_unit: Option<CredentialUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_policy: Option<RestartPolicy>,
+}
+
+pub fn unit_path(name: &str) -> String {
+    format!("{SYSTEMD_DIR}/{name}")
+}
+
+pub fn credential_unit_name(profile: &str, unit: &str) -> String {
+    let name = vug::starlark::sha256(format!("{profile}/{unit}").as_bytes());
+    format!("vug-credentials-{name}.service")
+}
+
+pub fn escaped(argument: &str) -> String {
+    let mut result = String::from("\"");
+    for c in argument.chars() {
+        match c {
+            '"' | '\\' => {
+                result.push('\\');
+                result.push(c);
+            }
+            '%' => {
+                result.push(c);
+                result.push(c);
+            }
+            c if c.is_ascii_control() => {
+                let _ = write!(result, "\\x{:02x}", c as u32);
+            }
+            c => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
+
+pub fn exec(values: &[String]) -> String {
+    format!(
+        ":{}",
+        values
+            .iter()
+            .map(|v| escaped(v))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+pub fn fixed_environment(host: &Host, config: &mut String) {
+    for (key, path) in [
+        ("HOME", host.home.as_path()),
+        (
+            "XDG_CONFIG_HOME",
+            host.trust.parent().unwrap().parent().unwrap(),
+        ),
+        ("XDG_STATE_HOME", host.state.parent().unwrap()),
+        (
+            "XDG_DATA_HOME",
+            host.store.parent().unwrap().parent().unwrap(),
+        ),
+    ] {
+        let setting = escaped(&format!("{key}={}", path.display()));
+        writeln!(config, "Environment={setting}").unwrap();
+    }
+}
+
+pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, ManagedUnit>, E> {
+    let declaration = &checked.declaration;
+    let dir = host.generation(&declaration.profile.id, n)?;
+    let mut result = BTreeMap::new();
+    for (name, unit) in &declaration.units {
+        let output = checked.lock.output(&unit.package, &unit.output);
+        let entry = |file: &str, args: &[String]| -> Vec<String> {
+            std::iter::once(format!("{output}/{file}"))
+                .chain(args.iter().cloned())
+                .collect()
+        };
+        let start = entry(&unit.executable, &unit.args);
+        let reload = unit
+            .reload_executable
+            .as_ref()
+            .map(|p| entry(p, &unit.reload_args))
+            .unwrap_or_default();
+        let credential_unit = if unit.credentials.is_empty() {
+            None
+        } else {
+            Some(crate::environment_credentials::definition(
+                host, checked, n, name,
+            )?)
+        };
+        let credential_digest = credential_unit
+            .as_ref()
+            .map(|_| crate::environment_credentials::fingerprint(checked, &unit.credentials))
+            .transpose()?;
+        let mut config = String::new();
+        if let Some(support) = &credential_unit {
+            writeln!(
+                config,
+                "[Unit]\nRequires={}\nAfter={}",
+                support.name, support.name
+            )
+            .unwrap();
+        }
+        writeln!(config, "[Service]\nType=exec\nExecStart={}", exec(&start)).unwrap();
+        for id in &unit.credentials {
+            let scope = crate::environment_credentials::scope(&declaration.profile.id, n);
+            writeln!(
+                config,
+                "LoadCredential={id}:%t/vug/credentials/{scope}/{id}"
+            )
+            .unwrap();
+        }
+        if declaration.profile.store_backend == Backend::VugOwned {
+            bind_outputs(host, checked, vec![output], &mut config)?;
+        }
+        if !reload.is_empty() {
+            writeln!(config, "ExecReload={}", exec(&reload)).unwrap();
+        }
+        result.insert(
+            name.clone(),
+            ManagedUnit {
+                generation: n,
+                path: dir.join("units").join(name),
+                config,
+                start,
+                reload,
+                credentials: unit.credentials.clone(),
+                credential_unit,
+                credential_digest,
+                policy: unit.restart_policy,
+                protected: unit.protected,
+            },
+        );
+    }
+    Ok(result)
+}
+
+pub fn bind_outputs<'a>(
+    host: &Host,
+    checked: &'a Checked,
+    mut pending: Vec<&'a str>,
+    config: &mut String,
+) -> Result<(), E> {
+    writeln!(config, "PrivateUsers=yes").unwrap();
+    let mut paths = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if paths.insert(path) {
+            pending.extend(
+                checked.lock.closure[path]
+                    .references
+                    .iter()
+                    .map(String::as_str),
+            );
+        }
+    }
+    for path in paths {
+        let physical = host.store.join(Path::new(path).file_name().unwrap());
+        let physical = physical
+            .to_str()
+            .filter(|p| !p.contains(':'))
+            .ok_or_else(|| Failure::invalid("unsupported systemd bind source path"))?;
+        writeln!(
+            config,
+            "BindReadOnlyPaths={}:{}",
+            escaped(physical),
+            escaped(path)
+        )
+        .unwrap();
+    }
+    Ok(())
+}
+
+pub type Planned = (
+    Vec<UnitPlan>,
+    BTreeMap<String, ManagedUnit>,
+    BTreeMap<String, Value>,
+);
+
+pub fn plan(
+    host: &Host,
+    trust: &crate::environment_lock::Trust,
+    manifest: Option<&crate::environment::Manifest>,
+    desired: BTreeMap<String, ManagedUnit>,
+    allow: &BTreeSet<String>,
+    promote: &BTreeSet<String>,
+    rollback: bool,
+) -> Result<Planned, E> {
+    let empty = BTreeMap::new();
+    let previous = manifest.map_or(&empty, |m| &m.units);
+    let names = previous
+        .keys()
+        .chain(desired.keys())
+        .collect::<BTreeSet<_>>();
+    if names.is_empty() && allow.is_empty() {
+        return Ok((vec![], BTreeMap::new(), BTreeMap::new()));
+    }
+    let paths = host::systemctl(&["show", "--property=UnitPath", "--value"])?;
+    if !paths
+        .split_ascii_whitespace()
+        .any(|p| Path::new(p) == host.home.join(SYSTEMD_DIR))
+    {
+        return Err(Failure::invalid(
+            "systemd user unit path does not include the managed directory",
+        ));
+    }
+    for name in allow {
+        if !unit_name(name) || !names.contains(name) {
+            return Err(Failure::invalid(
+                "protected override must name a directly managed vug unit",
+            ));
+        }
+    }
+    let mut links = BTreeMap::new();
+    let mut plans = Vec::new();
+    let mut seen = BTreeMap::new();
+    for name in names {
+        let prior = previous.get(name);
+        let next = desired.get(name);
+        let before = snapshot(&host.home, &unit_path(name))?;
+        let prior_path = prior.map(|p| p.path.as_path());
+        let owner = before.leaf.owner(prior_path);
+        if before.backup
+            || (prior.is_some() && owner != "vug")
+            || !matches!(owner, "unowned" | "vug")
+        {
+            return Err(Failure::collision(&unit_path(name), owner));
+        }
+        let state = UnitState::fetch(name)?;
+        if prior.is_none() && state.get("LoadState") != "not-found" {
+            return Err(Failure::collision(name, unit_owner(&state)));
+        }
+        if prior.is_some() && !matches!(state.get("LoadState"), "loaded" | "not-found")
+            || !state.get("DropInPaths").is_empty()
+            || state.get("NeedDaemonReload") == "yes"
+            || state
+                .get("Names")
+                .split_ascii_whitespace()
+                .any(|n| n != name)
+        {
+            return Err(Failure::collision(name, "unknown"));
+        }
+        if prior.is_some() && state.get("LoadState") == "loaded" {
+            let fragment = Path::new(state.get("FragmentPath"));
+            if fragment != host.home.join(unit_path(name)) && Some(fragment) != prior_path {
+                return Err(Failure::collision(name, unit_owner(&state)));
+            }
+        }
+        let active = state.active()?;
+        let policy = if rollback || promote.contains(name) {
+            RestartPolicy::Restart
+        } else {
+            next.or(prior).unwrap().policy
+        };
+        let changed = match (prior, next) {
+            (Some(a), Some(b)) => !same_definition(a, b) || (rollback && a.path != b.path),
+            (None, None) => false,
+            _ => true,
+        };
+        let previously_protected = prior.is_some_and(|p| p.protected)
+            || manifest
+                .and_then(|m| m.declaration.units.get(name))
+                .is_some_and(|u| u.protected);
+        let protected = name == "tmux-server.service"
+            || trust.protected_units.binary_search(name).is_ok()
+            || previously_protected
+            || next.is_some_and(|p| p.protected);
+        let clears_protection = (promote.is_empty() || promote.contains(name))
+            && previously_protected
+            && next.is_some_and(|p| !p.protected);
+        if (changed || clears_protection) && protected && !allow.contains(name) {
+            return Err(Failure::invalid(format!("protected unit denied: {name}")));
+        }
+        let mut action = "none";
+        let mut applied = next.cloned();
+        if changed {
+            if matches!(policy, RestartPolicy::Manual | RestartPolicy::NextLogin) {
+                action = "deferred";
+                applied = prior.cloned();
+            } else {
+                action = match (policy, prior, next, active) {
+                    (RestartPolicy::Restart, None, Some(_), _) => "start",
+                    (RestartPolicy::Restart, Some(_), None, true) => "stop",
+                    (RestartPolicy::Restart, Some(_), Some(_), true) => "restart",
+                    (RestartPolicy::Reload, Some(a), Some(b), true)
+                        if a.start == b.start
+                            && a.credential_digest == b.credential_digest
+                            && !a.reload.is_empty()
+                            && state.get("CanReload") == "yes" =>
+                    {
+                        "reload"
+                    }
+                    (RestartPolicy::Reload, _, _, true) => {
+                        return Err(Failure::invalid(format!("cannot safely reload {name}")));
+                    }
+                    _ => "definition",
+                };
+            }
+        } else if let Some(prior) = prior
+            && let Some(applied) = applied.as_mut()
+        {
+            applied.path = prior.path.clone();
+            applied.generation = prior.generation;
+            applied.credential_unit = prior.credential_unit.clone();
+            applied.config.clone_from(&prior.config);
+        }
+        if matches!(action, "reload" | "restart" | "stop" | "start") {
+            if !state.get("Job").is_empty() && state.get("Job") != "0" {
+                return Err(Failure::invalid(format!("pending job for {name}")));
+            }
+            related(
+                host,
+                &state,
+                name,
+                action,
+                trust,
+                prior.and_then(|u| u.credential_unit.as_ref()),
+                &mut seen,
+            )?;
+        }
+        let observe_activity = matches!(action, "reload" | "restart" | "stop" | "start");
+        let fields = unit_fields(&state, observe_activity);
+        seen.insert(name.clone(), fields);
+        let after = applied
+            .as_ref()
+            .map_or(Leaf::Missing, |unit| Leaf::Symlink(unit.path.clone()));
+        let credential_unit = applied.as_ref().and_then(|u| u.credential_unit.clone());
+        if let Some(unit) = applied {
+            links.insert(name.clone(), unit);
+        }
+        plans.push(UnitPlan {
+            name: name.clone(),
+            owner: "vug".into(),
+            action: action.into(),
+            protected,
+            guard: "allowed".into(),
+            active_state: if observe_activity {
+                state.get("ActiveState").into()
+            } else {
+                String::new()
+            },
+            before,
+            after,
+            invocation: if observe_activity {
+                state.get("InvocationID").into()
+            } else {
+                String::new()
+            },
+            credential_unit,
+            deferred_policy: (action == "deferred").then_some(policy),
+        });
+    }
+    for name in names_for_credentials(previous, &links) {
+        let helper = |units: &BTreeMap<String, ManagedUnit>| {
+            units.get(&name).and_then(|u| u.credential_unit.clone())
+        };
+        let prior = helper(previous);
+        let target = helper(&links);
+        let support_name = target.as_ref().or(prior.as_ref()).unwrap().name.clone();
+        if trust.protected_units.binary_search(&support_name).is_ok() {
+            return Err(Failure::invalid(format!(
+                "credential preparation unit is protected: {support_name}"
+            )));
+        }
+        let before = snapshot(&host.home, &unit_path(&support_name))?;
+        let owner = before.leaf.owner(prior.as_ref().map(|p| p.path.as_path()));
+        if before.backup
+            || (prior.is_some() && owner != "vug")
+            || !matches!(owner, "unowned" | "vug")
+        {
+            return Err(Failure::collision(&unit_path(&support_name), owner));
+        }
+        let state = UnitState::fetch(&support_name)?;
+        if let Some(prior) = &prior {
+            check_credential_unit(host, &state, prior)?;
+        } else if state.get("LoadState") != "not-found" {
+            return Err(Failure::collision(&support_name, unit_owner(&state)));
+        }
+        if !matches!(state.get("Job"), "" | "0") || state.active()? {
+            return Err(Failure::preconditions(
+                "credential preparation unit is busy",
+            ));
+        }
+        seen.insert(support_name.clone(), unit_fields(&state, true));
+        let after = target.map_or(Leaf::Missing, |unit| Leaf::Symlink(unit.path));
+        plans.push(UnitPlan {
+            name: support_name,
+            owner: "vug".into(),
+            action: if before.leaf == after {
+                "none"
+            } else {
+                "definition"
+            }
+            .into(),
+            protected: false,
+            guard: "allowed".into(),
+            active_state: state.get("ActiveState").into(),
+            before,
+            after,
+            invocation: state.get("InvocationID").into(),
+            credential_unit: None,
+            deferred_policy: None,
+        });
+    }
+    Ok((plans, links, seen))
+}
+
+fn names_for_credentials(
+    previous: &BTreeMap<String, ManagedUnit>,
+    next: &BTreeMap<String, ManagedUnit>,
+) -> BTreeSet<String> {
+    previous
+        .iter()
+        .chain(next)
+        .filter(|(_, unit)| unit.credential_unit.is_some())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn same_definition(a: &ManagedUnit, b: &ManagedUnit) -> bool {
+    a.credential_digest == b.credential_digest
+        && a.config
+            .lines()
+            .filter(|l| !l.starts_with("LoadCredential="))
+            .eq(b
+                .config
+                .lines()
+                .filter(|l| !l.starts_with("LoadCredential=")))
+}
+
+fn check_credential_unit(
+    host: &Host,
+    state: &UnitState,
+    support: &CredentialUnit,
+) -> Result<(), E> {
+    let fragment = Path::new(state.get("FragmentPath"));
+    if state.get("LoadState") != "loaded"
+        || (fragment != support.path && fragment != host.home.join(unit_path(&support.name)))
+        || !state.get("DropInPaths").is_empty()
+        || state.get("NeedDaemonReload") == "yes"
+        || state
+            .get("Names")
+            .split_ascii_whitespace()
+            .any(|n| n != support.name)
+    {
+        return Err(Failure::collision(&support.name, "unknown"));
+    }
+    Ok(())
+}
+
+fn unit_fields(state: &UnitState, activity: bool) -> Value {
+    let mut fields = state.fields.clone();
+    if !activity {
+        for key in ["ActiveState", "InvocationID", "Job"] {
+            fields.remove(key);
+        }
+    }
+    json!({"definition":fields, "owner":unit_owner(state)})
+}
+
+fn related_fields(state: &UnitState) -> Value {
+    // Other users of a dependency (such as a worker joining app.slice) are not in scope.
+    let definition = [
+        "Id",
+        "Names",
+        "LoadState",
+        "FragmentPath",
+        "SourcePath",
+        "DropInPaths",
+        "NeedDaemonReload",
+    ]
+    .map(|key| (key, state.get(key)))
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    json!({"definition":definition, "owner":unit_owner(state)})
+}
+
+fn unit_owner(state: &UnitState) -> &'static str {
+    let p = state.get("FragmentPath");
+    if p.contains("-home-manager-") {
+        "home-manager"
+    } else if p.starts_with("/etc/")
+        || p.starts_with("/run/current-system/")
+        || p.starts_with("/nix/store/")
+    {
+        "nixos"
+    } else if p.is_empty() {
+        "unknown"
+    } else {
+        "unmanaged"
+    }
+}
+
+fn related(
+    host: &Host,
+    state: &UnitState,
+    name: &str,
+    action: &str,
+    trust: &crate::environment_lock::Trust,
+    support: Option<&CredentialUnit>,
+    seen: &mut BTreeMap<String, Value>,
+) -> Result<(), E> {
+    if !state.get("Conflicts").is_empty() || !state.get("ConflictedBy").is_empty() {
+        let conflicts = state
+            .get("Conflicts")
+            .split_ascii_whitespace()
+            .chain(state.get("ConflictedBy").split_ascii_whitespace())
+            .filter(|name| *name != "shutdown.target");
+        for target in conflicts {
+            if UnitState::fetch(target)?.active()? {
+                return Err(Failure::invalid(format!(
+                    "{action} for {name} would affect {target}"
+                )));
+            }
+        }
+    }
+    let propagates = if action == "reload" {
+        &["PropagatesReloadTo"][..]
+    } else {
+        &[
+            "ConsistsOf",
+            "BoundBy",
+            "RequiredBy",
+            "PropagatesStopTo",
+            "Triggers",
+        ][..]
+    };
+    if let Some(target) = propagates
+        .iter()
+        .flat_map(|f| state.get(f).split_ascii_whitespace())
+        .next()
+    {
+        return Err(Failure::invalid(format!(
+            "{action} for {name} may propagate to {target}"
+        )));
+    }
+    for target in state.related(name) {
+        if target.starts_with("vug-apply-") {
+            return Err(Failure::invalid(format!(
+                "{name} explicitly references a transient worker"
+            )));
+        }
+        let dependency = UnitState::fetch(&target)?;
+        if let Some(support) = support.filter(|unit| unit.name == target) {
+            check_credential_unit(host, &dependency, support)?;
+            seen.entry(target)
+                .or_insert_with(|| unit_fields(&dependency, false));
+            continue;
+        }
+        let observer = format!(" {target} ");
+        if ["Requires", "Wants", "BindsTo"]
+            .iter()
+            .any(|k| format!(" {} ", state.get(k)).contains(&observer))
+            && !dependency.active()?
+            && target != "shutdown.target"
+        {
+            return Err(Failure::invalid(format!(
+                "{name} would start dependency {target}"
+            )));
+        }
+        if trust.protected_units.binary_search(&target).is_ok() || target == "tmux-server.service" {
+            return Err(Failure::invalid(format!(
+                "{name} is coupled to protected unit {target}"
+            )));
+        }
+        seen.entry(target)
+            .or_insert_with(|| related_fields(&dependency));
+    }
+    Ok(())
+}
+
+pub fn run_job(
+    host_state: &Host,
+    plan: &UnitPlan,
+    trust: &crate::environment_lock::Trust,
+) -> Result<(), E> {
+    let action = plan.action.as_str();
+    if matches!(action, "start" | "stop" | "reload" | "restart") {
+        let state = UnitState::fetch(&plan.name)?;
+        if state.get("ActiveState") != plan.active_state
+            || state.get("InvocationID") != plan.invocation
+            || state.get("NeedDaemonReload") == "yes"
+            || !matches!(state.get("Job"), "" | "0")
+            || !state.get("DropInPaths").is_empty()
+            || state
+                .get("Names")
+                .split_ascii_whitespace()
+                .any(|n| n != plan.name)
+        {
+            return Err(Failure::io(
+                "external unit activity or definition changed before the job",
+            ));
+        }
+        if let Leaf::Symlink(ref next) = plan.after {
+            let fragment = Path::new(state.get("FragmentPath"));
+            if state.get("LoadState") != "loaded"
+                || (fragment != next && fragment != host_state.home.join(unit_path(&plan.name)))
+            {
+                return Err(Failure::io("systemd did not load the planned managed unit"));
+            }
+        } else if !state.get("FragmentPath").is_empty() {
+            return Err(Failure::io(
+                "another unit definition took over the removed unit",
+            ));
+        }
+        related(
+            host_state,
+            &state,
+            &plan.name,
+            action,
+            trust,
+            plan.credential_unit.as_ref(),
+            &mut BTreeMap::new(),
+        )?;
+        host::systemctl(&["--job-mode=fail", action, "--", &plan.name])
+            .map_err(|error| Failure::unit_job(error.message))?;
+    }
+    Ok(())
+}

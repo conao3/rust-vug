@@ -7,7 +7,7 @@ import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
   model.validName_empty
   model.validName_upper
   model.validName_slash
-  model.validName_toml_suffix
+  model.validName_star_suffix
   model.validName_dot
   model.validName_dotdot
   model.validName_long
@@ -30,7 +30,7 @@ import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
   model.validVersion_upper
   model.validVersion_tilde
   model.validVersion_empty
-  model.validVersion_toml_suffix
+  model.validVersion_star_suffix
   model.validVersion_slash
   model.validVersion_inner
   model.validVersion_bad_inner

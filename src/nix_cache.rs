@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 mod nar;
+pub mod signed;
 mod store;
 
 pub use store::collect as collect_garbage;
@@ -166,6 +167,15 @@ impl NarInfo {
     }
 
     fn parse(text: &str, requested: &StorePath, key: &VerifyingKey) -> Result<Self, String> {
+        Self::parse_keyed(text, requested, KEY_NAME, key)
+    }
+
+    fn parse_keyed(
+        text: &str,
+        requested: &StorePath,
+        key_name: &str,
+        key: &VerifyingKey,
+    ) -> Result<Self, String> {
         let mut fields = BTreeMap::new();
         let mut signatures = Vec::new();
         for line in text.lines() {
@@ -212,7 +222,10 @@ impl NarInfo {
         };
         let fingerprint = info.fingerprint();
         if !signatures.into_iter().any(|value| {
-            let Some((KEY_NAME, encoded)) = value.split_once(':') else {
+            let Some(encoded) = value
+                .split_once(':')
+                .and_then(|(name, encoded)| (name == key_name).then_some(encoded))
+            else {
                 return false;
             };
             BASE64_STANDARD
@@ -221,7 +234,7 @@ impl NarInfo {
                 .and_then(|bytes| Signature::from_slice(&bytes).ok())
                 .is_some_and(|sig| key.verify_strict(fingerprint.as_bytes(), &sig).is_ok())
         }) {
-            return Err(format!("narinfo lacks a valid {KEY_NAME} signature"));
+            return Err(format!("narinfo lacks a valid {key_name} signature"));
         }
         Ok(info)
     }
@@ -248,6 +261,18 @@ pub fn parse_hash(value: &str) -> Result<String, String> {
     } else {
         Err(format!("expected a SHA-256 hash in Nix32, got {value:?}"))
     }
+}
+
+pub fn normalize_nar_hash(value: &str) -> Result<String, String> {
+    let Some(sri) = value.strip_prefix("sha256-") else {
+        return parse_hash(value);
+    };
+    let digest: [u8; 32] = BASE64_STANDARD
+        .decode(sri)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| format!("invalid SHA-256 SRI hash: {value:?}"))?;
+    Ok(nix_hash(&digest))
 }
 
 fn nix_hash(digest: &[u8; 32]) -> String {

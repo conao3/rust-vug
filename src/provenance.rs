@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use std::{fs, io};
@@ -66,9 +66,15 @@ struct Upstream {
 
 #[derive(Deserialize)]
 struct Version {
-    source: Source,
+    source: Option<Source>,
     #[serde(default)]
-    patches: Vec<String>,
+    patches: Vec<Patch>,
+}
+
+#[derive(Deserialize)]
+struct Patch {
+    file: String,
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -112,8 +118,8 @@ impl Report {
 
 #[derive(Default)]
 struct Changes {
-    package_record: bool,
-    versions: BTreeSet<String>,
+    package_touched: bool,
+    modules: BTreeSet<String>,
     patches: BTreeSet<String>,
 }
 
@@ -155,9 +161,15 @@ impl Git<'_> {
             &identity.tree_oid,
             "--",
             "packages/",
+            "lib/",
         ])?;
         let mut packages = BTreeMap::<String, Changes>::new();
+        let mut shared = BTreeSet::new();
         for path in git_lines(&diff)? {
+            if path.starts_with("lib/") && path.ends_with(".star") {
+                shared.insert(path.to_owned());
+                continue;
+            }
             let parts: Vec<_> = path.split('/').collect();
             let ["packages", shard, package, rest @ ..] = parts.as_slice() else {
                 continue;
@@ -169,19 +181,29 @@ impl Git<'_> {
                 continue;
             }
             let changes = packages.entry((*package).into()).or_default();
+            changes.package_touched = true;
             match rest {
-                ["package.toml"] => changes.package_record = true,
-                ["versions", file]
-                    if file
-                        .strip_suffix(".toml")
-                        .is_some_and(naming::model::valid_version) =>
-                {
-                    changes.versions.insert(path.into());
-                }
                 ["patches", file] if file.ends_with(".patch") => {
                     changes.patches.insert(path.into());
                 }
+                _ if path.ends_with(".star") => {
+                    changes.modules.insert(path.into());
+                }
                 _ => {}
+            }
+        }
+        if !shared.is_empty() {
+            for path in self.blobs(&identity.tree_oid, "packages")?.keys() {
+                if let ["packages", shard, package, "package.star"] =
+                    path.split('/').collect::<Vec<_>>().as_slice()
+                    && naming::model::valid_name(package)
+                    && naming::model::shard(package) == *shard
+                {
+                    packages.entry((*package).into()).or_default();
+                }
+            }
+            for changes in packages.values_mut() {
+                changes.modules.extend(shared.iter().cloned());
             }
         }
         Ok(packages)
@@ -218,13 +240,62 @@ impl Git<'_> {
         self.run(&["cat-file", "blob", oid])
     }
 
-    fn record<T: for<'de> Deserialize<'de>>(&self, oid: &str, path: &str) -> Result<T, String> {
-        let content = self
-            .blob(oid, RECORD_LIMIT)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let text = std::str::from_utf8(&content).map_err(|e| format!("{path}: {e}"))?;
-        toml::from_str(text).map_err(|e| format!("{path}: {e}"))
+    fn sources(&self, tree: &str, package: &str) -> Result<tempfile::TempDir, String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut total = 0;
+        for (path, oid) in self
+            .blobs(tree, package)?
+            .into_iter()
+            .chain(self.blobs(tree, "lib")?)
+        {
+            if !path.ends_with(".star") {
+                continue;
+            }
+            if !vug::starlark::relative(&path) {
+                return Err("invalid Starlark Git path".into());
+            }
+            let content = self.blob(&oid, RECORD_LIMIT)?;
+            total += content.len();
+            if total > 16 * 1024 * 1024 {
+                return Err("Starlark Git snapshot exceeds limit".into());
+            }
+            let file = root.path().join(path);
+            fs::create_dir_all(file.parent().unwrap())
+                .and_then(|()| fs::write(file, content))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(root)
     }
+}
+
+fn record<T: for<'de> Deserialize<'de>>(
+    root: &Path,
+    package: &str,
+    path: &str,
+    symbol: &str,
+) -> Result<(T, BTreeSet<PathBuf>), String> {
+    #[cfg(not(test))]
+    let load = crate::evaluate::record;
+    #[cfg(test)]
+    let load = vug::starlark::record;
+    let evaluated = load(root, Path::new(package), Path::new(path), symbol)?;
+    if evaluated
+        .value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return Err(format!("{path}: expected schema_version 1"));
+    }
+    let value = serde_json::from_value(evaluated.value).map_err(|e| format!("{path}: {e}"))?;
+    Ok((value, evaluated.modules.into_keys().collect()))
+}
+
+fn changed_modules(modules: &BTreeSet<PathBuf>, changes: &Changes) -> bool {
+    changes
+        .modules
+        .iter()
+        .any(|path| modules.contains(Path::new(path)))
 }
 
 fn git_lines(bytes: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
@@ -623,64 +694,65 @@ impl<D: Downloads> Inspection<'_, D> {
         package: &str,
         changes: Changes,
         findings: &mut Vec<Finding>,
-    ) -> Result<[Status; 3], String> {
+    ) -> Result<Option<[Status; 3]>, String> {
         let directory = naming::model::package_dir(package);
-        let package_path = format!("{directory}/package.toml");
-        let base = self.git.blobs(&self.identity.base_sha, &package_path)?;
+        let package_path = format!("{directory}/package.star");
         let tree = self.git.blobs(&self.identity.tree_oid, &directory)?;
-        let candidate = tree.get(&package_path);
-        let mut origins = Vec::new();
-        if let Some(oid) = base.get(&package_path) {
-            let record: Package = self.git.record(oid, &package_path)?;
-            origins = package_archive_origins(&record.upstream)?;
-        } else if let Some(sources) = self.policy.new_package_sources.get(package) {
-            origins = parse_origins(sources)?;
-        }
-        if let Some(sources) = self.policy.approved_sources.get(package) {
-            origins.extend(parse_origins(sources)?);
-        }
-        let candidate_origins = candidate
-            .map(|oid| self.git.record::<Package>(oid, &package_path))
-            .transpose()?
-            .map(|record| package_archive_origins(&record.upstream))
-            .transpose()?
-            .unwrap_or_default();
-        let redirects = self
-            .policy
-            .redirect_sources
-            .get(package)
-            .map(|sources| parse_origins(sources))
-            .transpose()?
-            .unwrap_or_default();
-
+        let candidate = self.git.sources(&self.identity.tree_oid, &directory)?;
+        let candidate_package = tree
+            .contains_key(&package_path)
+            .then(|| record::<Package>(candidate.path(), &directory, &package_path, "PACKAGE"))
+            .transpose()?;
+        let package_changed = changes.modules.contains(&package_path)
+            || candidate_package
+                .as_ref()
+                .is_some_and(|(_, modules)| changed_modules(modules, &changes));
+        let mut affected = changes.package_touched || package_changed;
         let mut referenced_patches = BTreeSet::new();
         let patch_prefix = format!("{directory}/patches/");
         let version_prefix = format!("{directory}/versions/");
-        let mut sources = Vec::new();
-        let mut status = [Status::Passed; 3];
-        for (path, oid) in tree.range(version_prefix.clone()..) {
+        let mut changed_sources = Vec::new();
+        for path in tree
+            .range(version_prefix.clone()..)
+            .map(|(path, _)| path)
+            .take_while(|_| !changes.modules.is_empty() || !changes.patches.is_empty())
+        {
             let Some(file) = path.strip_prefix(&version_prefix) else {
                 break;
             };
             if !file
-                .strip_suffix(".toml")
+                .strip_suffix(".star")
                 .is_some_and(naming::model::valid_version)
             {
                 continue;
             }
-            let directly_changed = changes.package_record || changes.versions.contains(path);
+            let (version, modules): (Version, _) =
+                record(candidate.path(), &directory, path, "RECORD")?;
+            let directly_changed = package_changed || changed_modules(&modules, &changes);
             if !directly_changed && changes.patches.is_empty() {
                 continue;
             }
-            let version: Version = self.git.record(oid, path)?;
             let version_patches = version
                 .patches
                 .iter()
                 .map(|patch| {
-                    if patch.contains('/') || !patch.ends_with(".patch") {
+                    if patch.file.contains('/')
+                        || !patch.file.ends_with(".patch")
+                        || !is_hex(&patch.sha256, 64)
+                    {
                         return Err(format!("{path}: invalid patch name"));
                     }
-                    Ok(format!("{patch_prefix}{patch}"))
+                    let full = format!("{patch_prefix}{}", patch.file);
+                    let oid = tree
+                        .get(&full)
+                        .ok_or_else(|| format!("{path}: missing patch {full}"))?;
+                    if sha256_reader(self.git.blob(oid, PATCH_LIMIT)?.as_slice())
+                        .map_err(|e| e.to_string())?
+                        != patch.sha256
+                    {
+                        return Err(format!("{path}: patch hash does not match {full}"));
+                    }
+                    Ok(full)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             if !directly_changed
@@ -690,12 +762,48 @@ impl<D: Downloads> Inspection<'_, D> {
             {
                 continue;
             }
+            affected = true;
             referenced_patches.extend(
                 version_patches
                     .into_iter()
                     .filter(|patch| directly_changed || changes.patches.contains(patch)),
             );
-            if version.source.url.starts_with("git+ssh://") {
+            if let Some(source) = version.source {
+                changed_sources.push((path, source));
+            }
+        }
+        if !affected {
+            return Ok(None);
+        }
+
+        let base = self.git.blobs(&self.identity.base_sha, &package_path)?;
+        let mut origins = Vec::new();
+        if base.contains_key(&package_path) {
+            let sources = self.git.sources(&self.identity.base_sha, &directory)?;
+            let (record, _): (Package, _) =
+                record(sources.path(), &directory, &package_path, "PACKAGE")?;
+            origins = package_archive_origins(&record.upstream)?;
+        } else if let Some(sources) = self.policy.new_package_sources.get(package) {
+            origins = parse_origins(sources)?;
+        }
+        if let Some(sources) = self.policy.approved_sources.get(package) {
+            origins.extend(parse_origins(sources)?);
+        }
+        let candidate_origins = candidate_package
+            .map(|(record, _)| package_archive_origins(&record.upstream))
+            .transpose()?
+            .unwrap_or_default();
+        let redirects = self
+            .policy
+            .redirect_sources
+            .get(package)
+            .map(|sources| parse_origins(sources))
+            .transpose()?
+            .unwrap_or_default();
+        let mut sources = Vec::new();
+        let mut status = [Status::Passed; 3];
+        for (path, source) in changed_sources {
+            if source.url.starts_with("git+ssh://") {
                 note(
                     Err(Issue::failed("private_git_source")),
                     &mut status[0],
@@ -705,7 +813,7 @@ impl<D: Downloads> Inspection<'_, D> {
                 );
                 continue;
             }
-            let allowed = parse_url(&version.source.url)
+            let allowed = parse_url(&source.url)
                 .map_err(|_| Issue::failed("invalid_source_url"))
                 .and_then(|url| {
                     if !candidate_origins
@@ -717,8 +825,7 @@ impl<D: Downloads> Inspection<'_, D> {
                     if !origins.iter().any(|origin| matches_origin(origin, &url)) {
                         return Err(Issue::approval("source_origin_unapproved"));
                     }
-                    let digest = version
-                        .source
+                    let digest = source
                         .sha256
                         .ok_or_else(|| Issue::failed("invalid_source_sha256"))?;
                     sources.push((path, url, digest));
@@ -780,7 +887,7 @@ impl<D: Downloads> Inspection<'_, D> {
                 findings,
             );
         }
-        Ok(status)
+        Ok(Some(status))
     }
 }
 
@@ -837,9 +944,10 @@ fn verify_with(
         findings: Vec::new(),
     };
     for (package, changes) in inspection.git.changes(&inspection.identity)? {
-        for (check, status) in
-            (3..=5).zip(inspection.package(&package, changes, &mut report.findings)?)
-        {
+        let Some(statuses) = inspection.package(&package, changes, &mut report.findings)? else {
+            continue;
+        };
+        for (check, status) in (3..=5).zip(statuses) {
             report.results.push(CheckResult {
                 identity: inspection.identity.clone(),
                 check,
@@ -938,21 +1046,31 @@ mod tests {
 
         fn package_record(&self, origin: &str) {
             self.write(
-                "packages/de/demo/package.toml",
-                format!("[upstream]\nsources = [\"{origin}\"]\n").as_bytes(),
+                "packages/de/demo/package.star",
+                format!(
+                    "PACKAGE = {}\n",
+                    json!({"schema_version":1,"upstream":{"sources":[origin]}})
+                )
+                .as_bytes(),
             );
         }
 
         fn version(&self, url: &str, bytes: &[u8], patch: bool) {
             let patches = if patch {
-                "patches = [\"1-fix.patch\"]\n"
+                vec![
+                    json!({"file":"1-fix.patch","sha256":sha256_reader(b"patch bytes".as_slice()).unwrap()}),
+                ]
             } else {
-                ""
+                vec![]
             };
             let hash = sha256_reader(bytes).unwrap();
             self.write(
-                "packages/de/demo/versions/1.toml",
-                format!("{patches}[source]\nurl = \"{url}\"\nsha256 = \"{hash}\"\n").as_bytes(),
+                "packages/de/demo/versions/1.star",
+                format!(
+                    "RECORD = {}\n",
+                    json!({"schema_version":1,"patches":patches,"source":{"url":url,"sha256":hash}})
+                )
+                .as_bytes(),
             );
         }
 
@@ -1176,5 +1294,51 @@ mod tests {
             [Status::Passed, Status::Failed, Status::Incomplete]
         );
         assert_eq!(report.findings[0].code, "redirect_outside_origins");
+    }
+
+    #[test]
+    fn changed_shared_module_rechecks_the_source_hash() {
+        let mut fixture = Fixture::new(Some(UPSTREAM));
+        let helper = "lib/release.star";
+        let write_helper = |fixture: &Fixture, bytes: &[u8]| {
+            let source = json!({"url":SOURCE,"sha256":sha256_reader(bytes).unwrap()});
+            fixture.write(helper, format!("source = {source}\n").as_bytes());
+        };
+        write_helper(&fixture, b"original");
+        fixture.write(
+            "packages/de/demo/versions/1.star",
+            b"load(\"//lib/release.star\", \"source\")\nRECORD = {\"schema_version\": 1, \"source\": source, \"patches\": []}\n",
+        );
+        fixture.write(
+            "packages/ot/other/package.star",
+            b"PACKAGE = {\"schema_version\": 1, \"upstream\": {\"sources\": [\"https://example.org/project\"]}}\n",
+        );
+        fixture.write(
+            "packages/ot/other/versions/1.star",
+            b"RECORD = {\"schema_version\": 1, \"patches\": []}\n",
+        );
+        fixture.commit();
+        fixture.base = fixture.git(&["rev-parse", "HEAD"]);
+        write_helper(&fixture, b"updated");
+        fixture.commit();
+        let report = fixture.verify(
+            &policy(),
+            DownloadsFixture {
+                files: BTreeMap::from([(SOURCE, b"updated".as_slice())]),
+                ..DownloadsFixture::default()
+            },
+        );
+        assert_eq!(statuses(&report), [Status::Passed; 3]);
+        let report = fixture.verify(
+            &policy(),
+            DownloadsFixture {
+                files: BTreeMap::from([(SOURCE, b"original".as_slice())]),
+                ..DownloadsFixture::default()
+            },
+        );
+        assert_eq!(
+            statuses(&report),
+            [Status::Passed, Status::Failed, Status::Incomplete]
+        );
     }
 }

@@ -1,5 +1,5 @@
 {
-  description = "vug: a declarative package manager and system builder";
+  description = "vug: declarative user environments from signed Nix closures";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";
@@ -51,6 +51,9 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             LEANFRAN_OFFLINE = "1";
+            VUG_BWRAP = "${pkgs.lib.getExe pkgs.bubblewrap}";
+            VUG_NIX = "${pkgs.lib.getExe pkgs.nix}";
+            VUG_NIX_STORE = "${pkgs.lib.getExe' pkgs.nix "nix-store"}";
             nativeBuildInputs = [
               pkgs.makeWrapper
               pkgs.pkg-config
@@ -59,7 +62,6 @@
             nativeCheckInputs = [ pkgs.gitMinimal ];
             postInstall = ''
               wrapProgram $out/bin/vug \
-                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.bubblewrap ]} \
                 --suffix PATH : ${
                   pkgs.lib.makeBinPath [
                     pkgs.gitMinimal

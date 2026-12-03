@@ -1,0 +1,981 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use vug::declaration::Backend;
+use vug::starlark::lowercase_hex;
+
+use crate::environment::{self as env, Checked, E, Failure, Host, Manifest, Plan};
+use crate::environment_files::{self as files, Leaf};
+use crate::environment_host::{self as host, UnitState};
+use crate::environment_login::{self, Session, Stamp};
+use crate::environment_units as units;
+
+#[derive(Deserialize, Serialize)]
+struct Status {
+    schema_version: u32,
+    operation_id: String,
+    plan_id: String,
+    profile: String,
+    state: String,
+    phase: String,
+    code: Option<String>,
+    result_exit_code: Option<i32>,
+    from_generation: Option<u64>,
+    to_generation: u64,
+    active_generation: Option<u64>,
+    journal: PathBuf,
+    units: Vec<UnitResult>,
+    recovery: Value,
+    detail: Value,
+    boot_id: String,
+    #[serde(default)]
+    recovery_attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login_invocation: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct UnitResult {
+    name: String,
+    action: String,
+    result: String,
+}
+
+impl Status {
+    fn terminal(&self) -> bool {
+        !matches!(self.state.as_str(), "accepted" | "running")
+    }
+    fn interrupted(&mut self) {
+        self.finish("needs_recovery", Some(&Failure::io("worker interrupted")));
+    }
+    fn finish(&mut self, state: &str, error: Option<&E>) {
+        self.state = state.to_owned();
+        self.phase = "finished".into();
+        self.code = error.map(|e| e.code.to_owned());
+        self.result_exit_code = Some(error.map_or(0, |e| e.exit));
+        self.detail = error.map_or(Value::Null, |e| e.detail.clone());
+        let action = match state {
+            "needs_recovery" => "recover",
+            "aborted" | "rolled_back" => "replan",
+            _ => "none",
+        };
+        self.recovery = json!({"action": action, "operation_id": self.operation_id});
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Event {
+    seq: u64,
+    at: String,
+    phase: String,
+    event: String,
+    target: String,
+    code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<JobState>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct JobState {
+    boot: String,
+    active: String,
+    invocation: String,
+}
+
+impl JobState {
+    fn matches(&self, state: &UnitState, boot: &str) -> bool {
+        self.boot == boot && same_activity(state, &self.active, &self.invocation)
+    }
+}
+
+fn same_activity(state: &UnitState, active: &str, invocation: &str) -> bool {
+    matches!(state.get("Job"), "" | "0")
+        && state.get("ActiveState") == active
+        && state.get("InvocationID") == invocation
+}
+
+fn unit_job(action: &str) -> bool {
+    matches!(action, "reload" | "restart" | "start" | "stop")
+}
+
+struct Operation {
+    dir: PathBuf,
+    plan: Plan,
+    status: Status,
+    seq: u64,
+}
+
+fn operation_id(id: &str) -> bool {
+    id.len() == 36
+        && id
+            .split('-')
+            .zip([8, 4, 4, 4, 12])
+            .all(|(s, n)| lowercase_hex(s, n))
+        && id.split('-').count() == 5
+}
+
+fn new_id() -> Result<String, E> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(Failure::io)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+pub fn boot_id() -> Result<String, E> {
+    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(Failure::io)?
+        .trim()
+        .to_owned())
+}
+
+fn opdir(host: &Host, id: &str) -> Result<PathBuf, E> {
+    if !operation_id(id) {
+        return Err(Failure::invalid("invalid operation UUID"));
+    }
+    let dir = host.state.join("operations").join(id);
+    if !files::private_dir(&dir, host.uid, false)? {
+        return Err(Failure::invalid("operation not found"));
+    }
+    Ok(dir)
+}
+
+impl Operation {
+    fn load(host: &Host, id: &str, recover: bool) -> Result<Self, E> {
+        let dir = opdir(host, id)?;
+        let plan = Plan::load(&dir.join("plan.json"))?;
+        let journal = PathBuf::from(format!("operations/{id}/events.jsonl"));
+        let (status, seq) = if recover {
+            let status = env::read_json(&dir.join("status.json"))?;
+            (status, read_events(&dir)?.last().map_or(0, |e| e.seq))
+        } else {
+            (
+                Status {
+                    schema_version: 1,
+                    operation_id: id.into(),
+                    plan_id: plan.plan_id.clone(),
+                    profile: plan.id().to_owned(),
+                    state: "accepted".into(),
+                    phase: "accepted".into(),
+                    code: None,
+                    result_exit_code: None,
+                    from_generation: plan.fixed.from_generation,
+                    to_generation: plan.fixed.to_generation,
+                    active_generation: host.current(plan.id())?,
+                    journal,
+                    units: plan
+                        .fixed
+                        .units
+                        .iter()
+                        .map(|u| UnitResult {
+                            name: u.name.clone(),
+                            action: u.action.clone(),
+                            result: if u.action == "deferred" {
+                                "deferred"
+                            } else if u.action == "none" {
+                                "done"
+                            } else {
+                                "pending"
+                            }
+                            .into(),
+                        })
+                        .collect(),
+                    recovery: Value::Null,
+                    detail: Value::Null,
+                    boot_id: boot_id()?,
+                    recovery_attempt: 0,
+                    login_invocation: plan
+                        .fixed
+                        .login
+                        .as_ref()
+                        .and_then(|_| std::env::var("INVOCATION_ID").ok()),
+                },
+                0,
+            )
+        };
+        Ok(Self {
+            dir,
+            plan,
+            status,
+            seq,
+        })
+    }
+    fn snapshot(&self) -> Result<(), E> {
+        env::save_json(&self.dir.join("status.json"), &self.status)
+    }
+    fn phase(&mut self, state: &str, phase: &str) -> Result<(), E> {
+        self.status.state = state.into();
+        self.status.phase = phase.into();
+        self.snapshot()
+    }
+    fn event(&mut self, event: &str, target: &str, code: Option<&str>) -> Result<(), E> {
+        self.write_event(event, target, code, None)
+    }
+    fn write_event(
+        &mut self,
+        event: &str,
+        target: &str,
+        code: Option<&str>,
+        unit: Option<JobState>,
+    ) -> Result<(), E> {
+        self.seq += 1;
+        let line = Event {
+            seq: self.seq,
+            at: host::utc(),
+            phase: self.status.phase.clone(),
+            event: event.into(),
+            target: target.into(),
+            code: code.map(str::to_owned),
+            unit,
+        };
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.dir.join("events.jsonl"))
+            .map_err(Failure::io)?;
+        let mut line = serde_json::to_vec(&line).map_err(Failure::io)?;
+        line.push(b'\n');
+        file.write_all(&line).map_err(Failure::io)?;
+        file.sync_all().map_err(Failure::io)?;
+        File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(Failure::io)
+    }
+    fn action(&mut self, target: &str, f: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.event("intent", target, None)?;
+        match f() {
+            Ok(()) => self.event("done", target, None),
+            Err(error) => {
+                self.event("error", target, Some(error.code))?;
+                Err(error)
+            }
+        }
+    }
+    fn job(
+        &mut self,
+        host: &Host,
+        plan: &units::UnitPlan,
+        trust: &crate::environment_lock::Trust,
+    ) -> Result<(), E> {
+        let target = format!("job:{}", plan.name);
+        self.event("intent", &target, None)?;
+        if let Err(error) = units::run_job(host, plan, trust) {
+            self.event("error", &target, Some(error.code))?;
+            return Err(error);
+        }
+        let state = UnitState::fetch(&plan.name)?;
+        let active = state.active()?;
+        if !matches!(state.get("Job"), "" | "0")
+            || (active && (plan.action == "stop" || state.get("InvocationID").is_empty()))
+        {
+            return Err(Failure::io("unit job outcome could not be confirmed"));
+        }
+        let observed = JobState {
+            boot: boot_id()?,
+            active: state.get("ActiveState").into(),
+            invocation: state.get("InvocationID").into(),
+        };
+        self.write_event("done", &target, None, Some(observed))
+    }
+}
+
+fn read_events(dir: &Path) -> Result<Vec<Event>, E> {
+    let path = dir.join("events.jsonl");
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    let data = crate::environment_lock::read_file(&path, 32 * 1024 * 1024).map_err(Failure::io)?;
+    data.lines()
+        .map(|line| serde_json::from_str(line).map_err(Failure::io))
+        .collect()
+}
+
+fn read_status(host: &Host, dir: &Path) -> Result<Status, E> {
+    let mut status: Status = env::read_json(&dir.join("status.json"))?;
+    if !status.terminal() {
+        let unit = if status.login_invocation.is_some() {
+            environment_login::watcher_name(&status.profile)
+        } else {
+            format!("vug-apply-{}.service", status.operation_id)
+        };
+        let unit = UnitState::fetch(&unit)?;
+        if status.boot_id != boot_id()?
+            || !matches!(
+                unit.get("ActiveState"),
+                "active" | "activating" | "reloading"
+            )
+            || status
+                .login_invocation
+                .as_ref()
+                .is_some_and(|id| id != unit.get("InvocationID"))
+        {
+            status = env::read_json(&dir.join("status.json"))?;
+            if !status.terminal() {
+                status.interrupted();
+                status.active_generation = host.current(&status.profile)?;
+            }
+        }
+    }
+    Ok(status)
+}
+
+fn workers(host: &Host) -> Result<Vec<(PathBuf, Status)>, E> {
+    let entries = match fs::read_dir(host.state.join("operations")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(Failure::io(e)),
+    };
+    let mut result = vec![];
+    for item in entries {
+        let item = item.map_err(Failure::io)?;
+        if !item.file_type().map_err(Failure::io)?.is_dir()
+            || !item.path().join("status.json").exists()
+        {
+            continue;
+        }
+        result.push((item.path(), read_status(host, &item.path())?));
+    }
+    result.sort_by_key(|(path, _)| {
+        fs::metadata(path.join("status.json"))
+            .and_then(|m| m.modified())
+            .ok()
+    });
+    Ok(result)
+}
+
+pub fn status(host: &Host, operation: Option<&str>, profile: Option<&str>) -> Result<Value, E> {
+    if let Some(operation) = operation {
+        return serde_json::to_value(read_status(host, &opdir(host, operation)?)?)
+            .map_err(Failure::io);
+    }
+    let id = profile.ok_or_else(|| Failure::invalid("profile or operation is required"))?;
+    let current = host.current(id)?;
+    let deferred = current
+        .map(|n| env::manifest(host, id, n).map(|m| m.deferred_units))
+        .transpose()?
+        .unwrap_or_default();
+    let operations: Vec<_> = workers(host)?
+        .into_iter()
+        .map(|(_, s)| s)
+        .filter(|s| s.profile == id)
+        .collect();
+    let pending: Vec<_> = operations
+        .iter()
+        .filter(|s| !s.terminal() || s.state == "needs_recovery")
+        .collect();
+    Ok(
+        json!({"schema_version":1, "profile":id, "active_generation":current, "latest":operations.last(), "pending":pending, "deferred_units":deferred}),
+    )
+}
+
+fn from_dir(host: &Host, id: &str, recover: bool, wait: bool) -> Result<(Value, i32), E> {
+    host::require_linger(&host.ctx.user)?;
+    let executable = fixed_worker()?;
+    let dir = opdir(host, id)?;
+    let previous_attempt = if recover {
+        let status = read_status(host, &dir)?;
+        if status.state != "needs_recovery" {
+            return Err(Failure::invalid("operation does not require recovery"));
+        }
+        Some(status.recovery_attempt)
+    } else {
+        None
+    };
+    let settings = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PATH",
+    ];
+    let pairs: Vec<_> = settings
+        .into_iter()
+        .filter_map(|k| std::env::var_os(k).map(|p| (k, PathBuf::from(p))))
+        .collect();
+    let vars = pairs
+        .iter()
+        .map(|(k, p)| (*k, p.as_path()))
+        .collect::<Vec<_>>();
+    let args = [
+        "__home-worker",
+        if recover { "recover" } else { "apply" },
+        id,
+    ];
+    host::systemd_launch(id, &executable, &args, &vars)?;
+    let started = Instant::now();
+    loop {
+        let step: Option<Status> = if dir.join("status.json").exists() {
+            Some(read_status(host, &dir)?)
+        } else {
+            None
+        };
+        if let Some(step) = step.filter(|s| previous_attempt.is_none_or(|n| n < s.recovery_attempt))
+        {
+            if !wait || step.terminal() {
+                let code = if wait {
+                    step.result_exit_code.unwrap_or_default()
+                } else {
+                    0
+                };
+                return Ok((serde_json::to_value(step).map_err(Failure::io)?, code));
+            }
+        } else if started.elapsed() > Duration::from_secs(20) {
+            let unit = format!("vug-apply-{id}.service");
+            if !matches!(
+                UnitState::fetch(&unit)?.get("ActiveState"),
+                "active" | "activating"
+            ) {
+                return Err(Failure::io("worker stopped before accepting the operation"));
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn fixed_worker() -> Result<PathBuf, E> {
+    let path = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(Failure::io)?;
+    let store_object = path
+        .strip_prefix("/nix/store")
+        .ok()
+        .and_then(|p| p.components().next())
+        .map(|p| Path::new("/nix/store").join(p));
+    if !store_object.as_ref().is_some_and(|path| {
+        path.to_str()
+            .is_some_and(|p| crate::environment_lock::store_path(p).is_ok())
+    }) {
+        return Err(Failure::invalid(
+            "apply requires vug from an absolute Nix store path",
+        ));
+    }
+    let metadata = fs::metadata(&path).map_err(Failure::io)?;
+    if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
+        return Err(Failure::invalid("worker executable is not immutable"));
+    }
+    Ok(path)
+}
+
+pub fn apply(host: &Host, path: &Path, wait: bool) -> Result<(Value, i32), E> {
+    let plan = Plan::load(path)?;
+    if plan.fixed.login.is_some() {
+        return Err(Failure::invalid(
+            "login plans can only be executed by the login watcher",
+        ));
+    }
+    plan.check_host(host)?;
+    host::require_linger(&host.ctx.user)?;
+    fixed_worker()?;
+    host.initialize()?;
+    let id = save_plan(host, &plan)?;
+    from_dir(host, &id, false, wait)
+}
+
+fn save_plan(host: &Host, plan: &Plan) -> Result<String, E> {
+    let id = new_id()?;
+    let dir = host.state.join("operations").join(&id);
+    files::private_dir(&dir, host.uid, true)?;
+    env::save_json(&dir.join("plan.json"), plan)?;
+    Ok(id)
+}
+
+pub fn login(host: &Host, profile: &str, session: &Session) -> Result<(), E> {
+    let _guard = host.exclusive()?;
+    let Some(n) = host.current(profile)? else {
+        return Ok(());
+    };
+    let Some(pending) = env::manifest(host, profile, n)?.pending_login else {
+        return Ok(());
+    };
+    if !pending.accepts(session) || !environment_login::claim(host, profile, session)? {
+        return Ok(());
+    }
+    let plan = env::login_plan(host, &pending, session)?;
+    if plan.id() != profile {
+        return Err(Failure::preconditions("deferred profile changed"));
+    }
+    let id = save_plan(host, &plan)?;
+    run(host, &mut Operation::load(host, &id, false)?)?;
+    Ok(())
+}
+
+pub fn recover(host: &Host, id: &str, wait: bool) -> Result<(Value, i32), E> {
+    from_dir(host, id, true, wait)
+}
+
+pub fn worker(host: &Host, id: &str, recover: bool) -> Result<i32, E> {
+    let _guard = host.exclusive()?;
+    let mut op = Operation::load(host, id, recover)?;
+    if recover {
+        if op.status.terminal() && op.status.state != "needs_recovery" {
+            return Err(Failure::invalid("operation does not require recovery"));
+        }
+        op.status.recovery_attempt = op
+            .status
+            .recovery_attempt
+            .checked_add(1)
+            .ok_or_else(|| Failure::invalid("recovery attempt counter exhausted"))?;
+        op.status.boot_id = boot_id()?;
+        op.status.login_invocation = None;
+        op.phase("running", "recovering")?;
+        let error = Failure::io("recovering an interrupted operation");
+        return finish(host, &mut op, Err(error), true);
+    }
+    run(host, &mut op)
+}
+
+fn run(host: &Host, op: &mut Operation) -> Result<i32, E> {
+    op.snapshot()?;
+    let result = perform(host, op);
+    let switched = matches!(op.status.phase.as_str(), "switching" | "unit_actions");
+    finish(host, op, result, switched)
+}
+
+fn finish(
+    host: &Host,
+    op: &mut Operation,
+    result: Result<(), E>,
+    switched: bool,
+) -> Result<i32, E> {
+    match result {
+        Ok(()) => op.status.finish("succeeded", None),
+        Err(error) => {
+            eprintln!("{}", error.message);
+            if switched {
+                op.phase("running", "recovering")?;
+                let failed = if error.exit == crate::version::other_status() {
+                    error
+                } else {
+                    Failure::io(&error.message)
+                };
+                match restore(host, op) {
+                    Ok(()) => op.status.finish("rolled_back", Some(&failed)),
+                    Err(recovery) => {
+                        eprintln!("{}", recovery.message);
+                        op.status.finish("needs_recovery", Some(&recovery));
+                    }
+                }
+            } else {
+                op.status.finish("aborted", Some(&error));
+            }
+        }
+    }
+    op.status.active_generation = host.current(op.plan.id())?;
+    op.snapshot()?;
+    Ok(op.status.result_exit_code.unwrap())
+}
+
+fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
+    op.phase("running", "preflight")?;
+    if workers(host)?
+        .iter()
+        .any(|(_, p)| p.operation_id != op.status.operation_id && p.state == "needs_recovery")
+    {
+        return Err(Failure::invalid("another operation requires recovery"));
+    }
+    let (plan, checked, mut target) = op.plan.reload(host, false)?;
+    if let Some(n) = plan.fixed.from_generation {
+        verify_roots(host, plan.id(), n, &env::manifest(host, plan.id(), n)?)?;
+    }
+    let mut generation = PathBuf::new();
+    op.action("generation", || {
+        generation = env::reserve(host, &plan)?;
+        Ok(())
+    })?;
+    op.phase("running", "fetching")?;
+    if plan.kind == "apply" {
+        op.action("closure", || {
+            if checked.declaration.profile.store_backend == Backend::VugOwned {
+                host.init_store()?;
+            }
+            host::pin_objects(
+                &checked.declaration.profile,
+                &checked.lock,
+                &checked.trust,
+                host.uid,
+                &checked.objects,
+                &host.store,
+                &generation.join("roots"),
+            )
+        })?;
+        op.action("generation-contents", || {
+            prepare(host, &checked, &target, &generation)
+        })?;
+    }
+    verify_roots(host, plan.id(), plan.fixed.to_generation, &target)?;
+    env::manifest(host, plan.id(), plan.fixed.to_generation)?;
+    op.action("credentials-preflight", || {
+        crate::environment_credentials::preflight(
+            host,
+            &checked.trust,
+            &target,
+            plan.fixed.to_generation,
+        )
+    })?;
+    op.phase("running", "prepared")?;
+    op.phase("running", "rechecking")?;
+    op.plan.reload(host, plan.kind == "apply")?;
+    if plan.kind == "apply"
+        && let Some(pending) = &mut target.pending_login
+    {
+        pending.enqueued = Some(Stamp::now()?);
+        op.action("login-deferral", || {
+            env::save_read_only(
+                &generation.join("manifest.json"),
+                &serde_json::to_vec(&target).map_err(Failure::io)?,
+            )
+        })?;
+    }
+    op.phase("running", "switching")?;
+    op.action("current", || switch_current(host, &plan, false))?;
+    for file in &plan.fixed.files {
+        if file.before.leaf == file.after {
+            continue;
+        }
+        op.action(&format!("file:{}", file.path), || {
+            files::switch(
+                &host.home,
+                &file.path,
+                &file.before.leaf,
+                &file.after,
+                &file.before.parents,
+            )
+        })?;
+    }
+    op.phase("running", "unit_actions")?;
+    for unit in &plan.fixed.units {
+        if unit.before.leaf == unit.after {
+            continue;
+        }
+        op.action(&format!("unit:{}", unit.name), || {
+            files::switch(
+                &host.home,
+                &units::unit_path(&unit.name),
+                &unit.before.leaf,
+                &unit.after,
+                &unit.before.parents,
+            )
+        })?;
+    }
+    if plan
+        .fixed
+        .units
+        .iter()
+        .any(|unit| unit.before.leaf != unit.after)
+    {
+        op.action("daemon-reload", || {
+            host::systemctl(&["daemon-reload"]).map(|_| ())
+        })?;
+    }
+    for (i, unit) in plan.fixed.units.iter().enumerate() {
+        if unit.after == unit.before.leaf {
+            continue;
+        }
+        let result = if unit_job(&unit.action) {
+            op.job(host, unit, &checked.trust)
+        } else {
+            Ok(())
+        };
+        op.status.units[i].result = if result.is_ok() { "done" } else { "failed" }.into();
+        op.snapshot()?;
+        result?;
+    }
+    Ok(())
+}
+
+fn prepare(host: &Host, checked: &Checked, target: &Manifest, dir: &Path) -> Result<(), E> {
+    files::private_dir(&dir.join("files"), host.uid, true)?;
+    files::private_dir(&dir.join("units"), host.uid, true)?;
+    files::private_dir(&dir.join("bin"), host.uid, true)?;
+    for (path, file) in &target.declaration.dotfiles {
+        let destination = dir.join("files").join(path);
+        fs::create_dir_all(destination.parent().unwrap()).map_err(Failure::io)?;
+        env::save_read_only(&destination, &checked.data[&file.source])?;
+    }
+    if !target.declaration.secrets.is_empty() {
+        let encrypted = dir.join("encrypted");
+        files::private_dir(&encrypted, host.uid, true)?;
+        for (id, secret) in &target.declaration.secrets {
+            env::save_read_only(
+                &encrypted.join(format!("{id}.yaml")),
+                &checked.data[&secret.sops_file],
+            )?;
+        }
+    }
+    for (name, unit) in &target.units {
+        if unit.path == dir.join("units").join(name) {
+            env::save_read_only(&unit.path, unit.config.as_bytes())?;
+            if let Some(support) = &unit.credential_unit {
+                env::save_read_only(&support.path, support.config.as_bytes())?;
+            }
+        }
+    }
+    let backend = target.declaration.profile.store_backend;
+    for attribute in target.lock.attributes.values() {
+        for output in attribute.outputs.values() {
+            let logical = Path::new(&output.store_path);
+            let physical = actual_store(host, backend, logical);
+            let source = physical.join("bin");
+            let entries = match fs::read_dir(&source) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Failure::io(e)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(Failure::io)?;
+                if entry.file_type().map_err(Failure::io)?.is_dir() {
+                    continue;
+                }
+                let filename = entry.file_name();
+                let destination = dir.join("bin").join(&filename);
+                let path = logical.join("bin").join(&filename);
+                match std::os::unix::fs::symlink(&path, &destination) {
+                    Ok(()) => (),
+                    Err(e)
+                        if e.kind() == ErrorKind::AlreadyExists
+                            && fs::read_link(&destination).ok().as_ref() == Some(&path) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        return Err(Failure::invalid("duplicate program in generation PATH"));
+                    }
+                    Err(e) => return Err(Failure::io(e)),
+                }
+            }
+        }
+    }
+    env::save_read_only(
+        &dir.join("manifest.json"),
+        &serde_json::to_vec(target).map_err(Failure::io)?,
+    )
+}
+
+pub fn actual_store(host: &Host, backend: Backend, logical: &Path) -> PathBuf {
+    if backend == Backend::NixDaemon {
+        logical.to_owned()
+    } else {
+        host.store.join(logical.file_name().unwrap())
+    }
+}
+
+pub fn verify_roots(host: &Host, profile: &str, n: u64, manifest: &Manifest) -> Result<(), E> {
+    let roots = host.generation(profile, n)?.join("roots");
+    let expected: std::collections::BTreeSet<_> = manifest
+        .lock
+        .closure
+        .keys()
+        .map(|p| {
+            actual_store(
+                host,
+                manifest.declaration.profile.store_backend,
+                Path::new(p),
+            )
+        })
+        .collect();
+    let found: std::collections::BTreeSet<_> = fs::read_dir(roots)
+        .map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                Failure::preconditions("generation roots are absent")
+            } else {
+                Failure::io(error)
+            }
+        })?
+        .map(|entry| entry.and_then(|e| fs::read_link(e.path())))
+        .collect::<Result<_, _>>()
+        .map_err(Failure::io)?;
+    if found != expected
+        || !expected
+            .iter()
+            .all(|root| root.exists() || fs::symlink_metadata(root).is_ok())
+    {
+        return Err(Failure::preconditions(
+            "generation roots are absent or do not match the lock",
+        ));
+    }
+    Ok(())
+}
+
+fn switch_current(host: &Host, plan: &Plan, reverse: bool) -> Result<(), E> {
+    let dir = host.profile(plan.id())?;
+    let leaf = |n: Option<u64>| {
+        n.map_or(Leaf::Missing, |n| {
+            Leaf::Symlink(format!("generations/{n}").into())
+        })
+    };
+    let mut before = leaf(plan.fixed.from_generation);
+    let mut after = leaf(Some(plan.fixed.to_generation));
+    if reverse {
+        std::mem::swap(&mut before, &mut after);
+    }
+    let actual = files::snapshot(&dir, "current")?;
+    if reverse && actual.leaf == after {
+        return Ok(());
+    }
+    files::switch(&dir, "current", &before, &after, &actual.parents)
+}
+
+fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
+    let events = read_events(&op.dir)?;
+    let attempted = |target: &str| {
+        events
+            .iter()
+            .any(|e| e.target == target && e.event == "intent" && e.phase != "recovering")
+    };
+    let plan = op.plan.clone();
+    let reverse = |path: &str, previous: &files::Snapshot, proposed: &Leaf| -> Result<(), E> {
+        let actual = files::snapshot(&host.home, path)?;
+        if actual.leaf == previous.leaf && !actual.backup {
+            return Ok(());
+        }
+        files::switch(
+            &host.home,
+            path,
+            proposed,
+            &previous.leaf,
+            &previous.parents,
+        )
+    };
+    for unit in plan.fixed.units.iter().rev() {
+        let target = format!("unit:{}", unit.name);
+        if attempted(&target) {
+            op.action(&target, || {
+                reverse(&units::unit_path(&unit.name), &unit.before, &unit.after)
+            })?;
+        }
+    }
+    for file in plan.fixed.files.iter().rev() {
+        let target = format!("file:{}", file.path);
+        if attempted(&target) {
+            op.action(&target, || reverse(&file.path, &file.before, &file.after))?;
+        }
+    }
+    if attempted("current") {
+        op.action("current", || switch_current(host, &plan, true))?;
+    }
+    if attempted("daemon-reload")
+        || plan
+            .fixed
+            .units
+            .iter()
+            .any(|unit| attempted(&format!("unit:{}", unit.name)))
+    {
+        op.action("daemon-reload", || {
+            host::systemctl(&["daemon-reload"]).map(|_| ())
+        })?;
+    }
+    restore_jobs(host, op, &events)
+}
+
+fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(), E> {
+    let plan = op.plan.clone();
+    let boot = boot_id()?;
+    let mut uncertain = false;
+    for unit in plan
+        .fixed
+        .units
+        .iter()
+        .rev()
+        .filter(|u| unit_job(&u.action))
+    {
+        let target = format!("job:{}", unit.name);
+        let latest = |recovering| {
+            events
+                .iter()
+                .rev()
+                .find(|event| event.target == target && (event.phase == "recovering") == recovering)
+        };
+        let Some(forward) = latest(false) else {
+            continue;
+        };
+        let state = UnitState::fetch(&unit.name)?;
+        if let Some(undo) = latest(true) {
+            uncertain |= !undo.unit.as_ref().is_some_and(|s| s.matches(&state, &boot));
+            continue;
+        }
+        if forward.event == "error" && same_activity(&state, &unit.active_state, &unit.invocation) {
+            continue;
+        }
+        if !forward
+            .unit
+            .as_ref()
+            .is_some_and(|s| s.matches(&state, &boot))
+        {
+            uncertain = true;
+            continue;
+        }
+        let trust = crate::environment_lock::Trust::load(&host.trust, host.uid)
+            .map_err(Failure::invalid)?;
+        if (unit.name == "tmux-server.service" || trust.protected_units.contains(&unit.name))
+            && !plan.fixed.allow_protected.contains(&unit.name)
+        {
+            uncertain = true;
+            continue;
+        }
+        let mut undo = unit.clone();
+        undo.action = match unit.action.as_str() {
+            "start" if !state.active()? => continue,
+            "start" => "stop",
+            "stop" => "start",
+            "reload" if !state.active()? || state.get("CanReload") != "yes" => {
+                uncertain = true;
+                continue;
+            }
+            action => action,
+        }
+        .into();
+        undo.after = unit.before.leaf.clone();
+        undo.active_state = state.get("ActiveState").into();
+        undo.invocation = state.get("InvocationID").into();
+        undo.credential_unit = plan
+            .fixed
+            .from_generation
+            .map(|n| env::manifest(host, plan.id(), n))
+            .transpose()?
+            .and_then(|prior| prior.units.get(&unit.name)?.credential_unit.clone());
+        op.job(host, &undo, &trust)?;
+    }
+    if uncertain {
+        return Err(Failure::io(
+            "unit state changed or job outcome is uncertain; inspect the unit before retrying",
+        ));
+    }
+    Ok(())
+}
+
+pub fn needed_generations(
+    host: &Host,
+    profile: &str,
+) -> Result<std::collections::BTreeSet<u64>, E> {
+    let mut keep = std::collections::BTreeSet::new();
+    let current = host.current(profile)?;
+    keep.extend(current);
+    let mut found_previous = false;
+    for (_, op) in workers(host)?.into_iter().rev() {
+        if op.profile != profile {
+            continue;
+        }
+        if !found_previous && op.state == "succeeded" && current == Some(op.to_generation) {
+            keep.extend(op.from_generation);
+            found_previous = true;
+        }
+        if !op.terminal() || op.state == "needs_recovery" {
+            keep.extend(op.from_generation);
+            keep.insert(op.to_generation);
+        }
+    }
+    Ok(keep)
+}

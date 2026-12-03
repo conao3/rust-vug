@@ -1,0 +1,866 @@
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use base64::prelude::{BASE64_STANDARD, Engine};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use vug::{
+    declaration::Declaration,
+    starlark::{Context, digest},
+};
+
+const OBJECT: &str = "11111111111111111111111111111111-vug-fixture-runtime";
+const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+const HEX: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+struct Fixture {
+    root: tempfile::TempDir,
+    key: SigningKey,
+    ctx: Context,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[73; 32]);
+        let mut hostname = [0; 256];
+        assert_eq!(
+            unsafe { libc::gethostname(hostname.as_mut_ptr(), hostname.len()) },
+            0
+        );
+        let host = unsafe { std::ffi::CStr::from_ptr(hostname.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let ctx = Context {
+            host,
+            user,
+            system: "x86_64-linux".into(),
+        };
+        for dir in ["home/.config/vug", "bin", "store/vug/nix-store"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        fs::set_permissions(
+            root.path().join("store/vug/nix-store"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::create_dir(root.path().join("store/vug/nix-store").join(OBJECT)).unwrap();
+        fs::set_permissions(
+            root.path().join("store/vug/nix-store").join(OBJECT),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let public = BASE64_STANDARD.encode(key.verifying_key().to_bytes());
+        fs::write(
+            root.path().join("home/.config/vug/trust.toml"),
+            format!(
+                r#"
+schema_version = 1
+[lock_keys]
+fixture-lock = "{public}"
+[substituters."https://fixture.invalid"]
+profiles = ["fixture"]
+[substituters."https://fixture.invalid".keys]
+fixture-cache = "{public}"
+"#
+            ),
+        )
+        .unwrap();
+        let stub = root.path().join("bin/systemctl");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=active\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let fixture = Self { root, key, ctx };
+        fixture.write_declaration(&fixture.ctx.host);
+        fixture.write_lock("https://fixture.invalid");
+        fixture
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn with_unit() -> Self {
+        let fixture = Self::new();
+        fs::create_dir_all(fixture.path("home/.config/systemd/user")).unwrap();
+        fixture.unit("vug-demo.service", "one", "restart", false);
+        fs::write(
+            fixture.path("bin/systemctl"),
+            r#"#!/bin/sh
+root="$HOME/.."
+for name do :; done
+case "$name" in
+  vug-demo.service) invocation="$root/invocation" ;;
+  vug-second.service) invocation="$root/second-invocation" ;;
+  *) invocation="$root/invocation-$name" ;;
+esac
+printf '%s\n' "$*" >> "$root/systemctl.log"
+case " $* " in
+  *UnitPath*) printf '%s\n' "$HOME/.config/systemd/user"; exit 0 ;;
+  *daemon-reload*) exit 0 ;;
+  *--job-mode=fail*)
+    case "$(cat "$root/job-mode" 2>/dev/null):$name" in
+      second-fails:vug-second.service) exit 1 ;;
+      second-unknown:vug-second.service) printf 'other' > "$invocation"; exit 1 ;;
+    esac
+    case "$(cat "$root/job-mode" 2>/dev/null)" in
+      fail) exit 1 ;;
+      unknown) printf 'other' > "$invocation"; exit 1 ;;
+    esac
+    case " $* " in
+      *" stop "*) rm -f "$invocation" ;;
+      *" reload "*) ;;
+      *) printf '%s' "$$" > "$invocation" ;;
+    esac
+    exit 0 ;;
+  *vug-apply-*) printf 'LoadState=loaded\nActiveState=active\n'; exit 0 ;;
+  *unrelated.timer*)
+    printf 'LoadState=loaded\nActiveState=active\nInvocationID=%s\n' "$(cat "$root/timer-invocation")"
+    exit 0 ;;
+  *app.slice*)
+    printf 'LoadState=loaded\nActiveState=active\nFragmentPath=%s\n' "$(cat "$root/slice-fragment")"
+    if [ -f "$root/worker-running" ]; then
+      printf 'RequiredBy=vug-demo.service vug-apply-00000000-0000-4000-8000-000000000001.service\n'
+    else
+      printf 'RequiredBy=vug-demo.service\n'
+    fi
+    exit 0 ;;
+esac
+link="$HOME/.config/systemd/user/$name"
+if [ -L "$link" ]; then
+  printf 'LoadState=loaded\nFragmentPath=%s\nNames=%s\nCanReload=yes\n' "$link" "$name"
+else
+  printf 'LoadState=not-found\n'
+fi
+if [ "$name" = vug-demo.service ] && [ -f "$root/slice-fragment" ]; then
+  printf 'Requires=app.slice\n'
+fi
+if [ "${name#vug-credentials-}" != "$name" ]; then
+  printf 'ActiveState=inactive\n'
+elif [ -f "$invocation" ]; then
+  printf 'ActiveState=active\nInvocationID=%s\n' "$(cat "$invocation")"
+else
+  printf 'ActiveState=inactive\n'
+fi
+"#,
+        )
+        .unwrap();
+        fixture
+    }
+
+    fn unit(&self, name: &str, arg: &str, policy: &str, protected: bool) {
+        self.write_declaration(&self.ctx.host);
+        let path = self.path("vug.star");
+        let text = fs::read_to_string(&path).unwrap();
+        let extra = format!(
+            r#"
+        "packages": {{"demo": {{"attr": ["hello"], "outputs": ["out"]}}}},
+        "units": {{"{name}": {{"owner": "vug", "package": "demo", "output": "out",
+            "executable": "bin/hello", "args": ["{arg}"], "restart_policy": "{policy}",
+            "protected": {}, "reload_executable": "bin/reload"}}}},
+"#,
+            if protected { "True" } else { "False" }
+        );
+        fs::write(path, text.replace("    }\n", &format!("{extra}    }}\n"))).unwrap();
+        self.write_lock("https://fixture.invalid");
+    }
+
+    fn two_units(&self, arg: &str) {
+        self.unit("vug-demo.service", arg, "restart", false);
+        let path = self.path("vug.star");
+        let text = fs::read_to_string(&path).unwrap();
+        let (before, units) = text.split_once("\"units\": {").unwrap();
+        let (first, after) = units.split_once("}},\n").unwrap();
+        let second = first.replace("vug-demo.service", "vug-second.service");
+        fs::write(
+            path,
+            format!("{before}\"units\": {{{first}}}, {second}}}}},\n{after}"),
+        )
+        .unwrap();
+        self.write_lock("https://fixture.invalid");
+    }
+
+    fn cmd(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let path = std::env::join_paths(
+            std::iter::once(self.path("bin")).chain(
+                std::env::var_os("PATH")
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(std::env::split_paths),
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vug"));
+        command
+            .current_dir(self.root.path())
+            .args(args)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_DATA_HOME", self.path("store"))
+            .env("PATH", path);
+        command
+    }
+
+    fn write_declaration(&self, host: &str) {
+        let user = &self.ctx.user;
+        fs::write(self.path("vug.star"), format!(r#"
+def configure(ctx):
+    return {{
+        "schema_version": 1,
+        "profile": {{"id": "fixture", "kind": "home", "host": "{host}", "user": "{user}", "system": "x86_64-linux", "store_backend": "vug-owned"}},
+        "nixpkgs": {{"rev": "{REVISION}", "allow_unfree": False, "permitted_insecure": []}},
+        "dotfiles": {{"demo": {{"owner": "vug", "source": "demo.txt"}}}},
+    }}
+"#)).unwrap();
+        fs::write(self.path("demo.txt"), "version 1\n").unwrap();
+    }
+
+    fn write_lock(&self, origin: &str) {
+        self.write_lock_with_sops(origin, false);
+    }
+
+    fn write_lock_with_sops(&self, origin: &str, sops: bool) {
+        let raw = vug::starlark::declaration(&self.path("vug.star"), &self.ctx)
+            .unwrap()
+            .value;
+        let declaration = Declaration::parse(raw).unwrap();
+        let path = format!("/nix/store/{OBJECT}");
+        let nar = empty_nar();
+        let hash = nix32(&nar);
+        let nar_size = nar.len();
+        let nar_signature = BASE64_STANDARD.encode(
+            self.key
+                .sign(format!("1;{path};{hash};{nar_size};").as_bytes())
+                .to_bytes(),
+        );
+        let declaration_digest = declaration.digest().unwrap();
+        let overlays_digest = digest(&declaration.overlays).unwrap();
+        let attributes = if declaration.packages.is_empty() {
+            json!({})
+        } else {
+            json!({"demo":{"attr":["hello"],"outputs":{"out":{"store_path":path}}}})
+        };
+        let mut lock = json!({
+            "schema_version": 1, "declaration_digest": declaration_digest, "lock_key_name": "fixture-lock",
+            "eval": {"nixpkgs_rev": REVISION, "system":"x86_64-linux", "allow_unfree":false,"permitted_insecure":[],"overlays_digest":overlays_digest},
+            "attributes": attributes, "runtime":{"vug":{"store_path":path,"executable":"bin/vug"}},
+            "closure":{(path.as_str()):{"nar_hash":hash,"nar_size":nar_size,"references":[],"substituter_hint":origin,"verified_key_name":"fixture-cache","nar_signature":nar_signature}}
+        });
+        if sops {
+            lock["runtime"]["sops"] = json!({"store_path":path,"executable":"bin/sops"});
+        }
+        let lock_digest = digest(&lock).unwrap();
+        let lock_signature = BASE64_STANDARD.encode(
+            self.key
+                .sign(format!("vug.lock/v1\n{lock_digest}").as_bytes())
+                .to_bytes(),
+        );
+        let attributes = if declaration.packages.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "[attributes.demo]\nattr = [\"hello\"]\n[attributes.demo.outputs.out]\nstore_path = \"{path}\""
+            )
+        };
+        let sops = if sops {
+            format!("[runtime.sops]\nstore_path = \"{path}\"\nexecutable = \"bin/sops\"")
+        } else {
+            String::new()
+        };
+        fs::write(
+            self.path("vug.lock"),
+            format!(
+                r#"
+schema_version = 1
+declaration_digest = "{declaration_digest}"
+lock_digest = "{lock_digest}"
+lock_key_name = "fixture-lock"
+lock_signature = "{lock_signature}"
+[eval]
+nixpkgs_rev = "{REVISION}"
+system = "x86_64-linux"
+allow_unfree = false
+permitted_insecure = []
+overlays_digest = "{overlays_digest}"
+{attributes}
+[runtime.vug]
+store_path = "{path}"
+executable = "bin/vug"
+{sops}
+[closure."{path}"]
+nar_hash = "{hash}"
+nar_size = {nar_size}
+references = []
+substituter_hint = "{origin}"
+verified_key_name = "fixture-cache"
+nar_signature = "{nar_signature}"
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn plan(&self) -> Vec<u8> {
+        let output = self.cmd(&["home", "plan"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn perform(&self, plan: &[u8], id: u32) -> (Output, Value) {
+        let id = format!("00000000-0000-4000-8000-{id:012x}");
+        let dir = self.path(&format!("state/vug/operations/{id}"));
+        for path in [
+            self.path("state/vug"),
+            self.path("state/vug/operations"),
+            dir.clone(),
+        ] {
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(dir.join("plan.json"), plan).unwrap();
+        let output = self.cmd(&["__home-worker", "apply", &id]);
+        let result = self.cmd(&["home", "status", "--operation", &id]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        (output, serde_json::from_slice(&result.stdout).unwrap())
+    }
+}
+
+fn empty_nar() -> Vec<u8> {
+    let mut nar = Vec::new();
+    for word in ["nix-archive-1", "(", "type", "directory", ")"] {
+        nar.extend_from_slice(&(word.len() as u64).to_le_bytes());
+        nar.extend_from_slice(word.as_bytes());
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    nar
+}
+
+#[test]
+fn credentials_require_a_locked_sops_and_a_private_key_before_switch() {
+    let f = Fixture::with_unit();
+    let (output, _) = f.perform(&f.plan(), 1);
+    assert!(output.status.success(), "{output:?}");
+    let path = f.path("vug.star");
+    let declaration = fs::read_to_string(&path).unwrap();
+    let declaration = declaration
+        .replace("\"args\": [\"one\"]", "\"args\": [\"one\"], \"credentials\": [\"payload\"]")
+        .replace(
+            "        \"units\":",
+            "        \"secrets\": {\"payload\": {\"sops_file\": \"fixture.sops.yaml\", \"key\": [\"payload\"]}},\n        \"units\":",
+        );
+    fs::write(path, declaration).unwrap();
+    fs::write(f.path("fixture.sops.yaml"), "payload: ENC[fixture]\n").unwrap();
+    f.write_lock("https://fixture.invalid");
+    let result = f.cmd(&["home", "plan"]);
+    assert_eq!(result.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fixed sops runtime"));
+
+    f.write_lock_with_sops("https://fixture.invalid", true);
+    let (output, status) = f.perform(&f.plan(), 2);
+    assert_eq!(output.status.code(), Some(254));
+    assert_eq!(status["state"], "aborted");
+    assert_eq!(status["active_generation"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sops_age_key_file"));
+}
+
+#[test]
+fn next_login_preserves_the_old_definition_and_excludes_protected_units() {
+    let f = Fixture::with_unit();
+    let (output, _) = f.perform(&f.plan(), 1);
+    assert!(output.status.success(), "{output:?}");
+    let link = f.path("home/.config/systemd/user/vug-demo.service");
+    let before = fs::read_link(&link).unwrap();
+    f.unit("vug-demo.service", "two", "next-login", false);
+    let (output, status) = f.perform(&f.plan(), 2);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(status["active_generation"], 2);
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+    let manifest = |generation| -> Value {
+        serde_json::from_slice(
+            &fs::read(f.path(&format!(
+                "state/vug/profiles/fixture/generations/{generation}/manifest.json"
+            )))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        manifest(2)["deferred_units"]["vug-demo.service"],
+        "next-login"
+    );
+    assert_eq!(
+        manifest(2)["pending_login"]["names"],
+        json!(["vug-demo.service"])
+    );
+    assert!(manifest(2)["pending_login"]["enqueued"].is_object());
+
+    f.unit("vug-demo.service", "three", "next-login", true);
+    let plan = f.cmd(&["home", "plan", "--allow-protected", "vug-demo.service"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let (output, status) = f.perform(&plan.stdout, 3);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(status["active_generation"], 3);
+    assert_eq!(
+        manifest(3)["deferred_units"]["vug-demo.service"],
+        "next-login"
+    );
+    assert!(manifest(3)["pending_login"].is_null());
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+
+    f.unit("vug-demo.service", "four", "next-login", false);
+    let plan = f.cmd(&["home", "plan"]);
+    assert_eq!(plan.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&plan.stderr).contains("protected unit denied"));
+}
+
+#[test]
+fn rollback_restores_the_retained_unit_set_without_deferring() {
+    let f = Fixture::with_unit();
+    f.write_declaration(&f.ctx.host);
+    f.write_lock("https://fixture.invalid");
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+
+    f.unit("vug-demo.service", "one", "restart", false);
+    assert!(f.perform(&f.plan(), 2).0.status.success());
+    f.unit("vug-demo.service", "one", "next-login", false);
+    assert!(f.perform(&f.plan(), 3).0.status.success());
+    let plan = f.cmd(&["home", "rollback", "--generation", "1"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let (output, status) = f.perform(&plan.stdout, 4);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(status["active_generation"], 1);
+    assert!(
+        !f.path("home/.config/systemd/user/vug-demo.service")
+            .is_symlink()
+    );
+}
+
+fn nix32(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::from("sha256:");
+    for i in (0..52).rev() {
+        let b = i * 5;
+        let byte = b / 8;
+        let chunk = u16::from(digest[byte]) | (u16::from(*digest.get(byte + 1).unwrap_or(&0)) << 8);
+        output.push(char::from(HEX[((chunk >> (b % 8)) & 31) as usize]));
+    }
+    output
+}
+
+#[test]
+fn activation_recheck_and_rollback_keep_signed_local_generations() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let (output, status) = f.perform(&plan, 1);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(status["state"], "succeeded");
+    assert_eq!(status["active_generation"], 1);
+    assert_eq!(
+        fs::read_to_string(f.path("home/demo")).unwrap(),
+        "version 1\n"
+    );
+    fs::write(f.path("demo.txt"), "version 2\n").unwrap();
+    let plan = f.plan();
+    let (output, status) = f.perform(&plan, 2);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(status["active_generation"], 2);
+    assert_eq!(
+        fs::read_to_string(f.path("home/demo")).unwrap(),
+        "version 2\n"
+    );
+    let gc = f.cmd(&[
+        "store",
+        "gc",
+        "--apply",
+        "--profile",
+        "fixture",
+        "--keep",
+        "1",
+    ]);
+    assert_eq!(
+        gc.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    let rollback = f.cmd(&["home", "rollback", "--generation", "1"]);
+    assert_eq!(
+        rollback.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    let (output, status) = f.perform(&rollback.stdout, 3);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(status["active_generation"], 1);
+    assert_eq!(
+        fs::read_to_string(f.path("home/demo")).unwrap(),
+        "version 1\n"
+    );
+    assert_eq!(
+        fs::read_link(f.path("state/vug/profiles/fixture/current")).unwrap(),
+        Path::new("generations/1")
+    );
+}
+
+#[test]
+fn doctor_reports_active_roots_and_detects_missing_pin() {
+    let f = Fixture::new();
+    let check = || -> Value {
+        let output = f.cmd(&["store", "doctor"]);
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(check()["checks"]["gc_roots"], "unknown");
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+    assert_eq!(check()["checks"]["gc_roots"], "passed");
+    fs::remove_file(f.path("state/vug/profiles/fixture/generations/1/roots/0")).unwrap();
+    assert_eq!(check()["checks"]["gc_roots"], "failed");
+}
+
+#[test]
+fn gc_cannot_prune_a_store_using_another_state_directory() {
+    let f = Fixture::new();
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+    let store = f.path("store/vug/nix-store");
+    let owned = store.join(".vug-owned");
+    fs::create_dir(&owned).unwrap();
+    fs::write(owned.join(OBJECT), "").unwrap();
+    let args = [
+        "store",
+        "gc",
+        "--apply",
+        "--profile",
+        "fixture",
+        "--keep",
+        "1",
+    ];
+
+    let output = f
+        .command(&args)
+        .env("XDG_STATE_HOME", f.path("other-state"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("belongs to a different state directory")
+    );
+    assert!(store.join(OBJECT).exists());
+    assert!(f.cmd(&args).status.success());
+    assert!(store.join(OBJECT).exists());
+}
+
+#[test]
+fn file_collision_after_plan_aborts_without_switching() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    fs::write(f.path("home/demo"), "external\n").unwrap();
+    let (output, status) = f.perform(&plan, 1);
+    assert_eq!(output.status.code(), Some(254));
+    assert_eq!(status["state"], "aborted");
+    assert!(status["active_generation"].is_null());
+    assert_eq!(
+        fs::read_to_string(f.path("home/demo")).unwrap(),
+        "external\n"
+    );
+    assert!(!f.path("state/vug/profiles/fixture/current").exists());
+}
+
+#[test]
+fn edited_generation_content_invalidates_a_saved_plan() {
+    let f = Fixture::with_unit();
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+    let plan = f.plan();
+    let generated = fs::read_link(f.path("home/demo")).unwrap();
+    assert_eq!(
+        fs::metadata(&generated).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    fs::set_permissions(&generated, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(generated, "externally edited\n").unwrap();
+    let (output, status) = f.perform(&plan, 2);
+    assert_eq!(output.status.code(), Some(254), "{:?}", output);
+    assert_eq!(status["state"], "aborted");
+    assert_eq!(status["code"], "PRECONDITIONS_CHANGED");
+    assert_eq!(status["active_generation"], 1);
+}
+
+#[test]
+fn rejects_backup_unregistered_origin_and_wrong_host_at_their_boundaries() {
+    let f = Fixture::new();
+    fs::write(f.path("home/demo.backup"), "leave intact").unwrap();
+    let output = f.cmd(&["home", "plan"]);
+    assert_eq!(output.status.code(), Some(254));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["code"],
+        "OWNERSHIP_CONFLICT"
+    );
+    fs::remove_file(f.path("home/demo.backup")).unwrap();
+    f.write_lock("https://new-origin.invalid");
+    let output = f.cmd(&["home", "plan"]);
+    assert_eq!(output.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("substituter is not permitted"));
+    f.write_declaration("not-the-fixture-host.invalid");
+    f.write_lock("https://fixture.invalid");
+    let output = f.cmd(&["home", "plan"]);
+    assert_eq!(output.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not match the local host"));
+    assert!(!f.path("state").exists());
+}
+
+#[test]
+fn rejects_home_manager_file_and_modified_lock_signature() {
+    let f = Fixture::new();
+    std::os::unix::fs::symlink(
+        "/nix/store/11111111111111111111111111111111-home-manager-files/demo",
+        f.path("home/demo"),
+    )
+    .unwrap();
+    let output = f.cmd(&["home", "plan"]);
+    assert_eq!(output.status.code(), Some(254));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["detail"],
+        json!({"path":"demo","owner":"home-manager"})
+    );
+    fs::remove_file(f.path("home/demo")).unwrap();
+    let lock_path = f.path("vug.lock");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let line = lock
+        .lines()
+        .find(|l| l.starts_with("lock_signature = "))
+        .unwrap();
+    let signature = BASE64_STANDARD.encode([1; 64]);
+    fs::write(
+        lock_path,
+        lock.replace(line, &format!("lock_signature = \"{signature}\"")),
+    )
+    .unwrap();
+    let output = f.cmd(&["home", "plan"]);
+    assert_eq!(output.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Ed25519 signature"));
+    assert!(!f.path("state").exists());
+}
+
+#[test]
+fn managed_unit_activity_is_scoped_and_rechecked() {
+    let f = Fixture::with_unit();
+    let plan = f.plan();
+    fs::write(f.path("timer-invocation"), "unrelated").unwrap();
+    let (output, status) = f.perform(&plan, 1);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    assert_eq!(status["state"], "succeeded");
+    let definition =
+        fs::read_to_string(f.path("home/.config/systemd/user/vug-demo.service")).unwrap();
+    assert!(
+        !fs::read_to_string(f.path("systemctl.log"))
+            .unwrap()
+            .contains("unrelated.timer")
+    );
+    assert!(definition.contains(&format!("/nix/store/{OBJECT}/bin/hello")));
+    assert!(!definition.contains("/bin/readlink"));
+    assert!(!definition.contains("/bin/vug"));
+    f.unit("vug-demo.service", "two", "restart", false);
+    let plan = f.plan();
+    fs::write(f.path("invocation"), "externally-restarted").unwrap();
+    let (output, status) = f.perform(&plan, 2);
+    assert_eq!(output.status.code(), Some(254), "{:?}", output);
+    assert_eq!(status["state"], "aborted");
+    assert_eq!(status["active_generation"], 1);
+    assert_eq!(
+        fs::read_to_string(f.path("home/.config/systemd/user/vug-demo.service")).unwrap(),
+        definition
+    );
+}
+
+#[test]
+fn transient_worker_on_shared_dependency_does_not_invalidate_plan() {
+    let f = Fixture::with_unit();
+    fs::write(f.path("slice-fragment"), "/etc/systemd/user/app.slice").unwrap();
+    let plan = f.plan();
+    fs::write(f.path("worker-running"), "").unwrap();
+    let (output, status) = f.perform(&plan, 1);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    assert_eq!(status["state"], "succeeded");
+
+    f.unit("vug-demo.service", "two", "restart", false);
+    let plan = f.plan();
+    fs::write(f.path("slice-fragment"), "/run/systemd/user/app.slice").unwrap();
+    let (output, status) = f.perform(&plan, 2);
+    assert_eq!(output.status.code(), Some(254), "{:?}", output);
+    assert_eq!(status["code"], "PRECONDITIONS_CHANGED");
+    assert_eq!(status["active_generation"], 1);
+}
+
+#[test]
+fn failed_restart_restores_definitions_but_unknown_jobs_require_recovery() {
+    for (mode, expected) in [("fail", "rolled_back"), ("unknown", "needs_recovery")] {
+        let f = Fixture::with_unit();
+        let (initial, _) = f.perform(&f.plan(), 1);
+        assert_eq!(initial.status.code(), Some(0), "{:?}", initial);
+        let unit = f.path("home/.config/systemd/user/vug-demo.service");
+        let original = fs::read_link(&unit).unwrap();
+        f.unit("vug-demo.service", "two", "restart", false);
+        fs::write(f.path("demo.txt"), "version 2\n").unwrap();
+        fs::write(f.path("job-mode"), mode).unwrap();
+        let (output, status) = f.perform(&f.plan(), 2);
+        assert_eq!(output.status.code(), Some(255), "{:?}", output);
+        assert_eq!(status["state"], expected);
+        assert_eq!(status["active_generation"], 1);
+        assert_eq!(fs::read_link(&unit).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(f.path("home/demo")).unwrap(),
+            "version 1\n"
+        );
+        let journal = fs::read_to_string(
+            f.path("state/vug/operations/00000000-0000-4000-8000-000000000002/events.jsonl"),
+        )
+        .unwrap();
+        assert!(journal.contains("\"target\":\"job:vug-demo.service\""));
+        assert!(journal.contains("\"phase\":\"recovering\""));
+    }
+}
+
+#[test]
+fn partial_apply_restarts_the_restored_definition_and_does_not_repeat_the_recovery_job() {
+    for (mode, expected) in [
+        ("second-fails", "rolled_back"),
+        ("second-unknown", "needs_recovery"),
+    ] {
+        let f = Fixture::with_unit();
+        f.two_units("one");
+        let (initial, _) = f.perform(&f.plan(), 1);
+        assert_eq!(initial.status.code(), Some(0), "{initial:?}");
+        let original_second = fs::read(f.path("second-invocation")).unwrap();
+        let unit = f.path("home/.config/systemd/user/vug-demo.service");
+        let before = fs::read_link(&unit).unwrap();
+        fs::write(f.path("systemctl.log"), "").unwrap();
+        f.two_units("two");
+        fs::write(f.path("job-mode"), mode).unwrap();
+        let (output, status) = f.perform(&f.plan(), 2);
+        assert_eq!(output.status.code(), Some(255), "{output:?}");
+        assert_eq!(status["state"], expected);
+        assert_eq!(status["active_generation"], 1);
+        assert_eq!(fs::read_link(&unit).unwrap(), before);
+        let restarts = || {
+            fs::read_to_string(f.path("systemctl.log"))
+                .unwrap()
+                .matches("--job-mode=fail restart -- vug-demo.service")
+                .count()
+        };
+        assert_eq!(restarts(), 2);
+        if expected == "needs_recovery" {
+            fs::write(f.path("second-invocation"), original_second).unwrap();
+            let id = "00000000-0000-4000-8000-000000000002";
+            f.cmd(&["__home-worker", "recover", id]);
+            let output = f.cmd(&["home", "status", "--operation", id]);
+            let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(status["state"], "rolled_back");
+            assert_eq!(restarts(), 2);
+        }
+    }
+}
+
+#[test]
+fn protects_managed_units_and_defers_manual_changes() {
+    let f = Fixture::with_unit();
+    f.unit("vug-protected.service", "one", "restart", true);
+    let denied = f.cmd(&["home", "plan"]);
+    assert_eq!(denied.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("protected unit denied"));
+    f.unit("vug-demo.service", "one", "restart", false);
+    let (output, _) = f.perform(&f.plan(), 1);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    let unit = f.path("home/.config/systemd/user/vug-demo.service");
+    let original = fs::read_link(&unit).unwrap();
+    f.unit("vug-demo.service", "two", "manual", false);
+    let (output, status) = f.perform(&f.plan(), 2);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    assert_eq!(status["units"][0]["action"], "deferred");
+    assert_eq!(fs::read_link(&unit).unwrap(), original);
+}
+
+#[test]
+fn protection_cannot_be_cleared_without_an_override() {
+    let f = Fixture::with_unit();
+    f.unit("vug-demo.service", "one", "restart", true);
+    let plan = f.cmd(&["home", "plan", "--allow-protected", "vug-demo.service"]);
+    assert!(plan.status.success(), "{:?}", plan);
+    assert!(f.perform(&plan.stdout, 1).0.status.success());
+    f.unit("vug-demo.service", "one", "restart", false);
+    let denied = f.cmd(&["home", "plan"]);
+    assert_eq!(denied.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("protected unit denied"));
+}
+
+#[test]
+fn reload_keeps_the_start_command_and_does_not_fall_back_to_restart() {
+    let f = Fixture::with_unit();
+    let (initial, _) = f.perform(&f.plan(), 1);
+    assert_eq!(initial.status.code(), Some(0), "{:?}", initial);
+    f.unit("vug-demo.service", "one", "reload", false);
+    let path = f.path("vug.star");
+    let declaration = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        declaration.replace(
+            "\"reload_executable\": \"bin/reload\"",
+            "\"reload_executable\": \"bin/reload\", \"reload_args\": [\"refresh\"]",
+        ),
+    )
+    .unwrap();
+    f.write_lock("https://fixture.invalid");
+    let plan = f.plan();
+    let target: Value = serde_json::from_slice(&plan).unwrap();
+    assert_eq!(target["fixed"]["units"][0]["action"], "reload");
+    fs::write(f.path("job-mode"), "fail").unwrap();
+    let (output, status) = f.perform(&plan, 2);
+    assert_eq!(output.status.code(), Some(255), "{:?}", output);
+    assert_eq!(status["state"], "rolled_back");
+    let log = fs::read_to_string(f.path("systemctl.log")).unwrap();
+    assert!(log.contains("--job-mode=fail reload -- vug-demo.service"));
+    assert!(!log.contains("--job-mode=fail restart"));
+}
