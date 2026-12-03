@@ -1,8 +1,8 @@
 # vug
 
-`vug` is a declarative package manager and system builder. The repository
-ships `vug version compare-versions`, which compares two version strings, and
-the `vug record` commands of `docs/record.md`, which validate package records.
+`vug` manages declarative user environments from signed Nix closures.
+See `docs/home.md` for the environment lifecycle and `docs/record.md` for the
+Starlark package registry.
 
 ## Lean and Rust
 
@@ -11,9 +11,9 @@ the `vug record` commands of `docs/record.md`, which validate package records.
   inside `leanfran::lean!` blocks in the `model` namespace and generated to
   Rust by `leanfran-build`. `src/version.rs` holds the ordering;
   `src/naming.rs` holds the record-name and path rules.
-- Rust owns the CLI (`clap`), `file://` input resolution, TOML parsing, the
-  canonical record writer, JSON/text/table output, and process exit codes. It
-  does not reimplement the ordering or the name and path rules.
+- Rust owns the CLI (`clap`), Starlark evaluation, TOML lock and trust
+  parsing, and JSON/text/table output. It does not reimplement ordering or
+  the registry name and path rules.
 - Lean definitions (`version`):
   - `Component` (`num`/`text`), `RunKind` — parsed component types.
   - `isSeparator`, `digitsToNat`, `runComponent`, `flush`, `parseLoop`,
@@ -25,9 +25,8 @@ the `vug record` commands of `docs/record.md`, which validate package records.
 - Lean definitions (`naming`):
   - `isNameFirstChar`, `isNameChar`, `isVersionFirstChar`, `isVersionChar`,
     `nameCharsOk`, `versionCharsOk` — character classes.
-  - `tomlSuffix`, `endsWithToml` — the `.toml` suffix test.
-  - `validName`, `validVersion` — the "Names and versions" rules of
-    `docs/record.md`.
+  - `starSuffix`, `endsWithStar` — the `.star` suffix test.
+  - `validName`, `validVersion` — the registry name and version rules.
   - `shard`, `packageDir`, `versionPath` — the record paths.
 - Lean theorems (`version`):
   - `compare_refl` — `compare a a = .eq` for every string.
@@ -58,10 +57,8 @@ the `vug record` commands of `docs/record.md`, which validate package records.
     `packageDir_toList`, `versionPath_toList`, `packageDir_suffix`,
     `prefix_slash_mem`, `suffix_append_cases`, `prefixLen`, and `decide`d
     ground-truth facts (`validName_hello`, `shard_single`, …) for the audit.
-- Record commands (`src/record.rs`): `record format-record --file PATH
-  [--write]`, `record check-record --file PATH`, `record check-tree --root
-  DIR`. TOML is parsed with the `toml` crate; the canonical writer is written
-  by hand to the rules of `docs/record.md`.
+- `record check-tree --root DIR` uses `src/registry.rs` to evaluate and
+  validate registry records, optionally returning their normalized data.
 
 ## Generation and verification
 

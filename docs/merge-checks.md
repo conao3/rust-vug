@@ -19,7 +19,7 @@ The input is an object with these fields.
 | `required_checks` | Objects with a numeric `check` and a nonempty string `target`. |
 | `results` | Objects with `check`, `target`, `identity`, `status`, and an optional `output_id`. |
 
-Each changed entry has a repository-relative `path` and two sides, `before` and `after`. Use a null side for an absent entry. Split a rename into a deletion and an addition. Each present side has a Git `mode` string and, for a regular package or version record, its UTF-8 TOML `text`. For other entries, callers may omit `text`. Both sides are read as Git objects by the caller.
+Each changed entry has a repository-relative `path` and two sides, `before` and `after`. Use a null side for an absent entry. Split a rename into a deletion and an addition. Each present side has a Git `mode` string and, for a regular package or version record, its normalized `evaluated` object. Obtain the objects with `vug record check-tree --root DIR --evaluated` on each exact Git tree and only proceed if both validations pass. Other entries may omit `evaluated`.
 
 Check 2 is computed from the diff. For each package touched, Checks 1 (format), 3 (source origins), 4 (source hashes), 5 (patch provenance), 6 (build and tests), 7 (reverse dependencies), and 8 (reproducibility) are required, with the package name as the target. Check 1 also requires the target `.` when the diff affects a path outside `packages/` or has no recognized package. The policy can enumerate additional targets. A check result must have the same identity as the request and match one required check and target. The supported statuses are `passed`, `failed` and `incomplete`. Checks 3 and 5 may also report `requires_approval` for completed checks whose provenance needs a policy exception.
 
@@ -28,10 +28,10 @@ The caller collects and supplies the complete Git diff, authenticates the policy
 ## Scope
 
 - `record_change` covers changes confined to recognized package, version and patch paths with regular nonexecutable files and no approval condition.
-- `approval_change` covers changes inside `packages/` that require review. This includes changing an existing `[source]` or `[upstream]` table, deleting a version, touching a core package, adding an arbitrary build command or a nonstandard path, using an executable file, and weakening test settings of an existing version. For a newly added version the policy still requires Check 6, including its mandatory tests.
+- `approval_change` covers changes inside `packages/` that require review. This includes changing existing `source` or `upstream` metadata, deleting a version, touching a core package, changing an overlay or its patches, adding a nonstandard path, or using an executable file. For a newly added version the policy still requires Check 6, including its mandatory tests.
 - `repository_change` takes precedence if any path is outside `packages/`.
 
-The scope check compares parsed TOML values. An omitted source `strip-components` means `1`. Modes other than `100644` and `100755`, duplicate paths, and empty diffs fail the scope check. When Check 3 or 5 requires approval, a package-only diff is reported as `approval_change` and the independently computed `Scope` still shows the diff check's own result.
+The scope check compares normalized Starlark values. Modes other than `100644` and `100755`, duplicate paths, and empty diffs fail the scope check. When Check 3 or 5 requires approval, a package-only diff is reported as `approval_change` and the independently computed `Scope` still shows the diff check's own result.
 
 ## Decision and output
 
@@ -77,4 +77,4 @@ Copy the JSON report's `Results` array into `decide-merge`'s `results` alongside
 
 The provenance gate verifies public HTTPS sources. A Git over SSH source in a version under review produces a `private_git_source` finding and requires a local build with the user's SSH credentials.
 
-With `--source-cache-dir`, the command writes each matched source archive and patch to the named directory as a file named by its lowercase SHA-256. The files are published individually after verification. Use the directory for a build only after checking that the required provenance results passed and supplying verified seed and dependency inputs. Pass the directory to `vug package build-package --source-cache-dir`.
+With `--source-cache-dir`, the command writes each matched source archive and patch to the named directory as a file named by its lowercase SHA-256. The files are published individually after verification. The directory is for the caller’s separate build checks; the vug client does not build packages.

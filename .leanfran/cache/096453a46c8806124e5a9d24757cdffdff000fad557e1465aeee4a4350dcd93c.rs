@@ -71,7 +71,7 @@ pub(crate) unsafe fn l_model_validVersion(mut x_1: Obj) -> u8 {
                             x_8 = l_List_beq___at___00model_validName_spec__0(x_2, x_7);
                             match x_8 as u32 {
                                 0 => {
-                                    x_9 = l_model_endsWithToml(x_2);
+                                    x_9 = l_model_endsWithStar(x_2);
                                     match x_9 as u32 {
                                         0 => {
                                             return x_4;
@@ -118,7 +118,7 @@ unsafe fn l_model_validName___closed__0_init() -> Obj {
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
     x_1 = rt::lean_box(0);
-    x_2 = l_model_tomlSuffix___closed__4___boxed__const__1();
+    x_2 = l_model_starSuffix___closed__4___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
@@ -144,7 +144,7 @@ pub(crate) unsafe fn l_model_validName___closed__0() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__4___boxed__const__1_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__4___boxed__const__1_init() -> Obj {
     let mut x_1: u32 = 0;
     let mut x_2: Obj = rt::lean_box(0);
     x_1 = 46u32;
@@ -152,12 +152,12 @@ unsafe fn l_model_tomlSuffix___closed__4___boxed__const__1_init() -> Obj {
     return x_2;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__4___boxed__const__1() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__4___boxed__const__1() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__4___boxed__const__1_init();
+    let v = l_model_starSuffix___closed__4___boxed__const__1_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -252,7 +252,7 @@ unsafe fn l_model_validName___closed__1_init() -> Obj {
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
     x_1 = l_model_validName___closed__0();
-    x_2 = l_model_tomlSuffix___closed__4___boxed__const__1();
+    x_2 = l_model_starSuffix___closed__4___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
@@ -279,11 +279,11 @@ pub(crate) unsafe fn l_model_validName___closed__1() -> Obj {
     unused_unsafe,
     clippy::all
 )]
-pub(crate) unsafe fn l_model_endsWithToml(mut x_1: Obj) -> u8 {
+pub(crate) unsafe fn l_model_endsWithStar(mut x_1: Obj) -> u8 {
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: u8 = 0;
-    x_2 = l_model_tomlSuffix();
-    x_3 = l_List_isSuffixOf___at___00model_endsWithToml_spec__0(x_2, x_1);
+    x_2 = l_model_starSuffix();
+    x_3 = l_List_isSuffixOf___at___00model_endsWithStar_spec__0(x_2, x_1);
     return x_3;
 }
 
@@ -296,18 +296,18 @@ pub(crate) unsafe fn l_model_endsWithToml(mut x_1: Obj) -> u8 {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix_init() -> Obj {
+unsafe fn l_model_starSuffix_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
-    x_1 = l_model_tomlSuffix___closed__4();
+    x_1 = l_model_starSuffix___closed__4();
     return x_1;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix_init();
+    let v = l_model_starSuffix_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -321,24 +321,24 @@ pub(crate) unsafe fn l_model_tomlSuffix() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__4_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__4_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
-    x_1 = l_model_tomlSuffix___closed__3();
-    x_2 = l_model_tomlSuffix___closed__4___boxed__const__1();
+    x_1 = l_model_starSuffix___closed__3();
+    x_2 = l_model_starSuffix___closed__4___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
     return x_3;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__4() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__4() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__4_init();
+    let v = l_model_starSuffix___closed__4_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -352,24 +352,24 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__4() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__3_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__3_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
-    x_1 = l_model_tomlSuffix___closed__2();
-    x_2 = l_model_tomlSuffix___closed__3___boxed__const__1();
+    x_1 = l_model_starSuffix___closed__2();
+    x_2 = l_model_starSuffix___closed__3___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
     return x_3;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__3() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__3() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__3_init();
+    let v = l_model_starSuffix___closed__3_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -383,24 +383,24 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__3() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__2_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__2_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
-    x_1 = l_model_tomlSuffix___closed__1();
-    x_2 = l_model_tomlSuffix___closed__2___boxed__const__1();
+    x_1 = l_model_starSuffix___closed__1();
+    x_2 = l_model_starSuffix___closed__2___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
     return x_3;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__2() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__2() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__2_init();
+    let v = l_model_starSuffix___closed__2_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -414,24 +414,24 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__2() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__1_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__1_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
-    x_1 = l_model_tomlSuffix___closed__0();
-    x_2 = l_model_tomlSuffix___closed__1___boxed__const__1();
+    x_1 = l_model_starSuffix___closed__0();
+    x_2 = l_model_starSuffix___closed__1___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
     return x_3;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__1() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__1() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__1_init();
+    let v = l_model_starSuffix___closed__1_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -445,24 +445,24 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__1() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__0_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__0_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
     let mut x_2: Obj = rt::lean_box(0);
     let mut x_3: Obj = rt::lean_box(0);
     x_1 = rt::lean_box(0);
-    x_2 = l_model_tomlSuffix___closed__0___boxed__const__1();
+    x_2 = l_model_starSuffix___closed__0___boxed__const__1();
     x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
     rt::lean_ctor_set(x_3, 0, x_2);
     rt::lean_ctor_set(x_3, 1, x_1);
     return x_3;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__0() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__0() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__0_init();
+    let v = l_model_starSuffix___closed__0_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -476,20 +476,20 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__0() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__0___boxed__const__1_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__0___boxed__const__1_init() -> Obj {
     let mut x_1: u32 = 0;
     let mut x_2: Obj = rt::lean_box(0);
-    x_1 = 108u32;
+    x_1 = 114u32;
     x_2 = rt::lean_box_uint32(x_1);
     return x_2;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__0___boxed__const__1() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__0___boxed__const__1() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__0___boxed__const__1_init();
+    let v = l_model_starSuffix___closed__0___boxed__const__1_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -503,20 +503,20 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__0___boxed__const__1() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__1___boxed__const__1_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__1___boxed__const__1_init() -> Obj {
     let mut x_1: u32 = 0;
     let mut x_2: Obj = rt::lean_box(0);
-    x_1 = 109u32;
+    x_1 = 97u32;
     x_2 = rt::lean_box_uint32(x_1);
     return x_2;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__1___boxed__const__1() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__1___boxed__const__1() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__1___boxed__const__1_init();
+    let v = l_model_starSuffix___closed__1___boxed__const__1_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -530,34 +530,7 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__1___boxed__const__1() -> Obj {
     unreachable_code,
     clippy::all
 )]
-unsafe fn l_model_tomlSuffix___closed__2___boxed__const__1_init() -> Obj {
-    let mut x_1: u32 = 0;
-    let mut x_2: Obj = rt::lean_box(0);
-    x_1 = 111u32;
-    x_2 = rt::lean_box_uint32(x_1);
-    return x_2;
-}
-#[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__2___boxed__const__1() -> Obj {
-    thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
-    if let Some(v) = CELL.with(|c| c.get().copied()) {
-        return v;
-    }
-    let v = l_model_tomlSuffix___closed__2___boxed__const__1_init();
-    rt::lean_mark_persistent(v);
-    CELL.with(|c| *c.get_or_init(|| v))
-}
-
-#[allow(
-    dead_code,
-    non_snake_case,
-    unused_mut,
-    unused_assignments,
-    unused_variables,
-    unreachable_code,
-    clippy::all
-)]
-unsafe fn l_model_tomlSuffix___closed__3___boxed__const__1_init() -> Obj {
+unsafe fn l_model_starSuffix___closed__2___boxed__const__1_init() -> Obj {
     let mut x_1: u32 = 0;
     let mut x_2: Obj = rt::lean_box(0);
     x_1 = 116u32;
@@ -565,12 +538,39 @@ unsafe fn l_model_tomlSuffix___closed__3___boxed__const__1_init() -> Obj {
     return x_2;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
-pub(crate) unsafe fn l_model_tomlSuffix___closed__3___boxed__const__1() -> Obj {
+pub(crate) unsafe fn l_model_starSuffix___closed__2___boxed__const__1() -> Obj {
     thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
     if let Some(v) = CELL.with(|c| c.get().copied()) {
         return v;
     }
-    let v = l_model_tomlSuffix___closed__3___boxed__const__1_init();
+    let v = l_model_starSuffix___closed__2___boxed__const__1_init();
+    rt::lean_mark_persistent(v);
+    CELL.with(|c| *c.get_or_init(|| v))
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    clippy::all
+)]
+unsafe fn l_model_starSuffix___closed__3___boxed__const__1_init() -> Obj {
+    let mut x_1: u32 = 0;
+    let mut x_2: Obj = rt::lean_box(0);
+    x_1 = 115u32;
+    x_2 = rt::lean_box_uint32(x_1);
+    return x_2;
+}
+#[allow(dead_code, non_snake_case, clippy::all)]
+pub(crate) unsafe fn l_model_starSuffix___closed__3___boxed__const__1() -> Obj {
+    thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
+    if let Some(v) = CELL.with(|c| c.get().copied()) {
+        return v;
+    }
+    let v = l_model_starSuffix___closed__3___boxed__const__1_init();
     rt::lean_mark_persistent(v);
     CELL.with(|c| *c.get_or_init(|| v))
 }
@@ -585,7 +585,7 @@ pub(crate) unsafe fn l_model_tomlSuffix___closed__3___boxed__const__1() -> Obj {
     unused_unsafe,
     clippy::all
 )]
-pub(crate) unsafe fn l_List_isSuffixOf___at___00model_endsWithToml_spec__0(
+pub(crate) unsafe fn l_List_isSuffixOf___at___00model_endsWithStar_spec__0(
     mut x_1: Obj,
     mut x_2: Obj,
 ) -> u8 {
@@ -594,7 +594,7 @@ pub(crate) unsafe fn l_List_isSuffixOf___at___00model_endsWithToml_spec__0(
     let mut x_5: u8 = 0;
     x_3 = l_List_reverse___redArg(x_1);
     x_4 = l_List_reverse___redArg(x_2);
-    x_5 = l_List_isPrefixOf___at___00List_isSuffixOf___at___00model_endsWithToml_spec__0_spec__0(
+    x_5 = l_List_isPrefixOf___at___00List_isSuffixOf___at___00model_endsWithStar_spec__0_spec__0(
         x_3, x_4,
     );
     rt::lean_dec(x_4);
@@ -727,7 +727,7 @@ pub(crate) unsafe fn l_List_reverseAux___redArg(mut x_1: Obj, mut x_2: Obj) -> O
     unused_unsafe,
     clippy::all
 )]
-pub(crate) unsafe fn l_List_isPrefixOf___at___00List_isSuffixOf___at___00model_endsWithToml_spec__0_spec__0(
+pub(crate) unsafe fn l_List_isPrefixOf___at___00List_isSuffixOf___at___00model_endsWithStar_spec__0_spec__0(
     mut x_1: Obj,
     mut x_2: Obj,
 ) -> u8 {
@@ -1657,7 +1657,7 @@ pub(crate) unsafe fn l_model_validName(mut x_1: Obj) -> u8 {
                             x_8 = l_List_beq___at___00model_validName_spec__0(x_2, x_7);
                             match x_8 as u32 {
                                 0 => {
-                                    x_9 = l_model_endsWithToml(x_2);
+                                    x_9 = l_model_endsWithStar(x_2);
                                     match x_9 as u32 {
                                         0 => {
                                             return x_4;
@@ -1925,7 +1925,7 @@ pub(crate) unsafe fn l_model_versionPath___closed__0() -> Obj {
 )]
 unsafe fn l_model_versionPath___closed__1_init() -> Obj {
     let mut x_1: Obj = rt::lean_box(0);
-    x_1 = rt::lean_mk_string_unchecked(".toml", 5, 5);
+    x_1 = rt::lean_mk_string_unchecked(".star", 5, 5);
     return x_1;
 }
 #[allow(dead_code, non_snake_case, clippy::all)]
@@ -1945,16 +1945,6 @@ pub fn valid_version(s: impl AsRef<str>) -> bool {
     unsafe {
         let __a0: Obj = rt::ToLean::to_lean(s.as_ref());
         let __r: u8 = l_model_validVersion(__a0);
-        (__r) != 0
-    }
-}
-
-#[doc = "Lean: `model.endsWithToml : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
-#[::leanfran::exported("model.endsWithToml")]
-pub fn ends_with_toml(l: Vec<char>) -> bool {
-    unsafe {
-        let __a0: Obj = rt::list_to_lean(l, |v0| rt::ToLean::to_lean(v0));
-        let __r: u8 = l_model_endsWithToml(__a0);
         (__r) != 0
     }
 }
@@ -1991,6 +1981,16 @@ pub fn is_version_char(c: char) -> bool {
     }
 }
 
+#[doc = "Lean: `model.endsWithStar : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
+#[::leanfran::exported("model.endsWithStar")]
+pub fn ends_with_star(l: Vec<char>) -> bool {
+    unsafe {
+        let __a0: Obj = rt::list_to_lean(l, |v0| rt::ToLean::to_lean(v0));
+        let __r: u8 = l_model_endsWithStar(__a0);
+        (__r) != 0
+    }
+}
+
 #[doc = "Lean: `model.validName : String → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
 #[::leanfran::exported("model.validName")]
 pub fn valid_name(s: impl AsRef<str>) -> bool {
@@ -2023,6 +2023,15 @@ pub fn package_dir(name: impl AsRef<str>) -> String {
     }
 }
 
+#[doc = "Lean: `model.starSuffix : List Char` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
+#[::leanfran::exported("model.starSuffix")]
+pub fn star_suffix() -> Vec<char> {
+    unsafe {
+        let __r: Obj = l_model_starSuffix();
+        rt::list_from_lean(__r, |v0| <char as rt::FromLean>::from_lean(v0))
+    }
+}
+
 #[doc = "Lean: `model.versionCharsOk : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
 #[::leanfran::exported("model.versionCharsOk")]
 pub fn version_chars_ok(arg0: Vec<char>) -> bool {
@@ -2031,15 +2040,6 @@ pub fn version_chars_ok(arg0: Vec<char>) -> bool {
         let __r: u8 = l_model_versionCharsOk(__a0);
         rt::lean_dec(__a0);
         (__r) != 0
-    }
-}
-
-#[doc = "Lean: `model.tomlSuffix : List Char` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
-#[::leanfran::exported("model.tomlSuffix")]
-pub fn toml_suffix() -> Vec<char> {
-    unsafe {
-        let __r: Obj = l_model_tomlSuffix();
-        rt::list_from_lean(__r, |v0| <char as rt::FromLean>::from_lean(v0))
     }
 }
 
@@ -2090,14 +2090,6 @@ pub mod lean {
             rt::Lean::from_owned(rt::lean_box(__r as usize))
         }
     }
-    #[doc = "`ends_with_toml` on handles. Lean: `model.endsWithToml : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
-    pub fn ends_with_toml(l: impl rt::IntoLean<rt::List<char>>) -> rt::Lean<bool> {
-        unsafe {
-            let __a0: Obj = rt::IntoLean::<rt::List<char>>::into_obj(l);
-            let __r: u8 = l_model_endsWithToml(__a0);
-            rt::Lean::from_owned(rt::lean_box(__r as usize))
-        }
-    }
     #[doc = "`shard` on handles. Lean: `model.shard : String → String` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
     pub fn shard(name: impl rt::IntoLean<String>) -> rt::Lean<String> {
         unsafe {
@@ -2132,6 +2124,14 @@ pub mod lean {
             rt::Lean::from_owned(rt::lean_box(__r as usize))
         }
     }
+    #[doc = "`ends_with_star` on handles. Lean: `model.endsWithStar : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
+    pub fn ends_with_star(l: impl rt::IntoLean<rt::List<char>>) -> rt::Lean<bool> {
+        unsafe {
+            let __a0: Obj = rt::IntoLean::<rt::List<char>>::into_obj(l);
+            let __r: u8 = l_model_endsWithStar(__a0);
+            rt::Lean::from_owned(rt::lean_box(__r as usize))
+        }
+    }
     #[doc = "`valid_name` on handles. Lean: `model.validName : String → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
     pub fn valid_name(s: impl rt::IntoLean<String>) -> rt::Lean<bool> {
         unsafe {
@@ -2161,6 +2161,14 @@ pub mod lean {
             rt::Lean::from_owned(__r)
         }
     }
+    #[doc = "`star_suffix` on handles. Lean: `model.starSuffix : List Char` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
+    pub fn star_suffix() -> rt::Lean<rt::List<char>> {
+        unsafe {
+            let __r: Obj = l_model_starSuffix();
+            rt::lean_inc(__r);
+            rt::Lean::from_owned(__r)
+        }
+    }
     #[doc = "`version_chars_ok` on handles. Lean: `model.versionCharsOk : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
     pub fn version_chars_ok(arg0: impl rt::IntoLean<rt::List<char>>) -> rt::Lean<bool> {
         unsafe {
@@ -2168,14 +2176,6 @@ pub mod lean {
             let __r: u8 = l_model_versionCharsOk(__a0);
             rt::lean_dec(__a0);
             rt::Lean::from_owned(rt::lean_box(__r as usize))
-        }
-    }
-    #[doc = "`toml_suffix` on handles. Lean: `model.tomlSuffix : List Char` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
-    pub fn toml_suffix() -> rt::Lean<rt::List<char>> {
-        unsafe {
-            let __r: Obj = l_model_tomlSuffix();
-            rt::lean_inc(__r);
-            rt::Lean::from_owned(__r)
         }
     }
     #[doc = "`name_chars_ok` on handles. Lean: `model.nameCharsOk : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
@@ -2227,14 +2227,6 @@ pub mod local {
             rt::Local::from_owned(rt::lean_box(__r as usize))
         }
     }
-    #[doc = "`ends_with_toml` on handles. Lean: `model.endsWithToml : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
-    pub fn ends_with_toml(l: impl rt::IntoLean<rt::List<char>>) -> rt::Local<bool> {
-        unsafe {
-            let __a0: Obj = rt::IntoLean::<rt::List<char>>::into_obj(l);
-            let __r: u8 = l_model_endsWithToml(__a0);
-            rt::Local::from_owned(rt::lean_box(__r as usize))
-        }
-    }
     #[doc = "`shard` on handles. Lean: `model.shard : String → String` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
     pub fn shard(name: impl rt::IntoLean<String>) -> rt::Local<String> {
         unsafe {
@@ -2269,6 +2261,14 @@ pub mod local {
             rt::Local::from_owned(rt::lean_box(__r as usize))
         }
     }
+    #[doc = "`ends_with_star` on handles. Lean: `model.endsWithStar : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
+    pub fn ends_with_star(l: impl rt::IntoLean<rt::List<char>>) -> rt::Local<bool> {
+        unsafe {
+            let __a0: Obj = rt::IntoLean::<rt::List<char>>::into_obj(l);
+            let __r: u8 = l_model_endsWithStar(__a0);
+            rt::Local::from_owned(rt::lean_box(__r as usize))
+        }
+    }
     #[doc = "`valid_name` on handles. Lean: `model.validName : String → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
     pub fn valid_name(s: impl rt::IntoLean<String>) -> rt::Local<bool> {
         unsafe {
@@ -2298,6 +2298,14 @@ pub mod local {
             rt::Local::from_owned(__r)
         }
     }
+    #[doc = "`star_suffix` on handles. Lean: `model.starSuffix : List Char` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
+    pub fn star_suffix() -> rt::Local<rt::List<char>> {
+        unsafe {
+            let __r: Obj = l_model_starSuffix();
+            rt::lean_inc(__r);
+            rt::Local::from_owned(__r)
+        }
+    }
     #[doc = "`version_chars_ok` on handles. Lean: `model.versionCharsOk : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
     pub fn version_chars_ok(arg0: impl rt::IntoLean<rt::List<char>>) -> rt::Local<bool> {
         unsafe {
@@ -2305,14 +2313,6 @@ pub mod local {
             let __r: u8 = l_model_versionCharsOk(__a0);
             rt::lean_dec(__a0);
             rt::Local::from_owned(rt::lean_box(__r as usize))
-        }
-    }
-    #[doc = "`toml_suffix` on handles. Lean: `model.tomlSuffix : List Char` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]
-    pub fn toml_suffix() -> rt::Local<rt::List<char>> {
-        unsafe {
-            let __r: Obj = l_model_tomlSuffix();
-            rt::lean_inc(__r);
-            rt::Local::from_owned(__r)
         }
     }
     #[doc = "`name_chars_ok` on handles. Lean: `model.nameCharsOk : List Char → Bool` (module `LeanRustGen.Embed.vug.h94a0f4b351753ceb.model`)."]

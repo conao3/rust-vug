@@ -208,7 +208,7 @@ struct DiffEntry {
 #[serde(deny_unknown_fields)]
 struct Blob {
     mode: String,
-    text: Option<String>,
+    evaluated: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl DiffEntry {
@@ -556,7 +556,7 @@ fn inspect(
     }
 
     match rest {
-        ["package.toml"] => {
+        ["package.star"] => {
             let (before, after) = record_sides(entry)?;
             if let Some(before) = &before
                 && before.get("upstream") != after.as_ref().and_then(|r| r.get("upstream"))
@@ -566,29 +566,32 @@ fn inspect(
         }
         ["versions", file]
             if file
-                .strip_suffix(".toml")
+                .strip_suffix(".star")
                 .is_some_and(naming::model::valid_version) =>
         {
             let (before, after) = record_sides(entry)?;
             if let Some(after) = &after {
-                if after.get("build").is_some_and(|build| {
-                    build.get("kind").and_then(toml::Value::as_str) == Some("commands")
-                        || build
-                            .get("configure-command")
-                            .and_then(toml::Value::as_array)
-                            .is_some_and(|command| !command.is_empty())
-                }) {
-                    flag("arbitrary_build_command");
+                let overlay = |record: &serde_json::Map<String, serde_json::Value>| {
+                    record
+                        .get("build")
+                        .and_then(|b| b.get("kind"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("overlay")
+                };
+                if overlay(after) && before != Some(after) {
+                    flag("overlay_changed");
                 }
-                if before
-                    .as_ref()
-                    .is_some_and(|before| tests_weakened(before, after))
+                if after
+                    .get("patches")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|p| !p.is_empty())
+                    && before.as_ref().and_then(|b| b.get("patches")) != after.get("patches")
                 {
-                    flag("tests_disabled");
+                    flag("patches_changed");
                 }
                 change.source_changed = before
                     .as_ref()
-                    .is_some_and(|before| source_table(before) != source_table(after));
+                    .is_some_and(|before| before.get("source") != after.get("source"));
                 if change.source_changed {
                     reasons.push(Reason::path("existing_source_changed", &entry.path));
                 }
@@ -598,46 +601,36 @@ fn inspect(
                 reasons.push(Reason::path("version_deleted", &entry.path));
             }
         }
-        ["patches", file] if file.ends_with(".patch") => {}
+        ["patches", file] if file.ends_with(".patch") => flag("patches_changed"),
         _ => flag("unrecognized_package_path"),
     }
     Ok(change)
 }
 
-fn record_sides(entry: &DiffEntry) -> Result<(Option<toml::Table>, Option<toml::Table>), String> {
-    let parse = |blob: &Blob| {
-        let text = blob
-            .text
-            .as_deref()
-            .ok_or_else(|| format!("{}: missing record text", entry.path))?;
-        text.parse().map_err(|e| format!("{}: {e}", entry.path))
-    };
-    Ok((
-        entry.before.as_ref().map(parse).transpose()?,
-        entry.after.as_ref().map(parse).transpose()?,
-    ))
-}
+type EvaluatedRecord = serde_json::Map<String, serde_json::Value>;
 
-fn source_table(record: &toml::Table) -> Option<toml::Table> {
-    let mut table = record.get("source")?.as_table()?.clone();
-    table
-        .entry("strip-components")
-        .or_insert(toml::Value::Integer(1));
-    Some(table)
-}
-
-fn tests_weakened(before: &toml::Table, after: &toml::Table) -> bool {
-    fn field<'a>(record: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
-        record.get("check")?.get(key)
+fn record_sides(
+    entry: &DiffEntry,
+) -> Result<(Option<&EvaluatedRecord>, Option<&EvaluatedRecord>), String> {
+    fn parsed<'a>(
+        blob: Option<&'a Blob>,
+        path: &str,
+    ) -> Result<Option<&'a EvaluatedRecord>, String> {
+        blob.map(|blob| {
+            blob.evaluated
+                .as_ref()
+                .filter(|record| {
+                    record
+                        .get("schema_version")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(1)
+                })
+                .ok_or_else(|| format!("{path}: missing evaluated schema_version 1 record"))
+        })
+        .transpose()
     }
-    let newly_disabled = field(before, "enabled").and_then(toml::Value::as_bool) == Some(true)
-        && field(after, "enabled").and_then(toml::Value::as_bool) == Some(false);
-    let before_skip = field(before, "skip").and_then(toml::Value::as_array);
-    let newly_skipped = field(after, "skip")
-        .and_then(toml::Value::as_array)
-        .is_some_and(|skip| {
-            skip.iter()
-                .any(|test| before_skip.is_none_or(|old| !old.contains(test)))
-        });
-    newly_disabled || newly_skipped
+    Ok((
+        parsed(entry.before.as_ref(), &entry.path)?,
+        parsed(entry.after.as_ref(), &entry.path)?,
+    ))
 }

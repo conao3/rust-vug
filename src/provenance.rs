@@ -66,9 +66,15 @@ struct Upstream {
 
 #[derive(Deserialize)]
 struct Version {
-    source: Source,
+    source: Option<Source>,
     #[serde(default)]
-    patches: Vec<String>,
+    patches: Vec<Patch>,
+}
+
+#[derive(Deserialize)]
+struct Patch {
+    file: String,
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -170,10 +176,10 @@ impl Git<'_> {
             }
             let changes = packages.entry((*package).into()).or_default();
             match rest {
-                ["package.toml"] => changes.package_record = true,
+                ["package.star"] => changes.package_record = true,
                 ["versions", file]
                     if file
-                        .strip_suffix(".toml")
+                        .strip_suffix(".star")
                         .is_some_and(naming::model::valid_version) =>
                 {
                     changes.versions.insert(path.into());
@@ -181,6 +187,7 @@ impl Git<'_> {
                 ["patches", file] if file.ends_with(".patch") => {
                     changes.patches.insert(path.into());
                 }
+                _ if path.ends_with(".star") => changes.package_record = true,
                 _ => {}
             }
         }
@@ -218,13 +225,54 @@ impl Git<'_> {
         self.run(&["cat-file", "blob", oid])
     }
 
-    fn record<T: for<'de> Deserialize<'de>>(&self, oid: &str, path: &str) -> Result<T, String> {
-        let content = self
-            .blob(oid, RECORD_LIMIT)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let text = std::str::from_utf8(&content).map_err(|e| format!("{path}: {e}"))?;
-        toml::from_str(text).map_err(|e| format!("{path}: {e}"))
+    fn sources(&self, tree: &str, package: &str) -> Result<tempfile::TempDir, String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut total = 0;
+        for (path, oid) in self
+            .blobs(tree, package)?
+            .into_iter()
+            .chain(self.blobs(tree, "lib")?)
+        {
+            if !path.ends_with(".star") {
+                continue;
+            }
+            if !vug::starlark::relative(&path) {
+                return Err("invalid Starlark Git path".into());
+            }
+            let content = self.blob(&oid, RECORD_LIMIT)?;
+            total += content.len();
+            if total > 16 * 1024 * 1024 {
+                return Err("Starlark Git snapshot exceeds limit".into());
+            }
+            let file = root.path().join(path);
+            fs::create_dir_all(file.parent().unwrap())
+                .and_then(|()| fs::write(file, content))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(root)
     }
+}
+
+fn record<T: for<'de> Deserialize<'de>>(
+    root: &Path,
+    package: &str,
+    path: &str,
+    symbol: &str,
+) -> Result<T, String> {
+    #[cfg(not(test))]
+    let load = crate::evaluate::record;
+    #[cfg(test)]
+    let load = vug::starlark::record;
+    let evaluated = load(root, Path::new(package), Path::new(path), symbol)?;
+    if evaluated
+        .value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return Err(format!("{path}: expected schema_version 1"));
+    }
+    serde_json::from_value(evaluated.value).map_err(|e| format!("{path}: {e}"))
 }
 
 fn git_lines(bytes: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
@@ -625,13 +673,14 @@ impl<D: Downloads> Inspection<'_, D> {
         findings: &mut Vec<Finding>,
     ) -> Result<[Status; 3], String> {
         let directory = naming::model::package_dir(package);
-        let package_path = format!("{directory}/package.toml");
+        let package_path = format!("{directory}/package.star");
         let base = self.git.blobs(&self.identity.base_sha, &package_path)?;
         let tree = self.git.blobs(&self.identity.tree_oid, &directory)?;
-        let candidate = tree.get(&package_path);
+        let candidate = self.git.sources(&self.identity.tree_oid, &directory)?;
         let mut origins = Vec::new();
-        if let Some(oid) = base.get(&package_path) {
-            let record: Package = self.git.record(oid, &package_path)?;
+        if base.contains_key(&package_path) {
+            let sources = self.git.sources(&self.identity.base_sha, &directory)?;
+            let record: Package = record(sources.path(), &directory, &package_path, "PACKAGE")?;
             origins = package_archive_origins(&record.upstream)?;
         } else if let Some(sources) = self.policy.new_package_sources.get(package) {
             origins = parse_origins(sources)?;
@@ -639,8 +688,9 @@ impl<D: Downloads> Inspection<'_, D> {
         if let Some(sources) = self.policy.approved_sources.get(package) {
             origins.extend(parse_origins(sources)?);
         }
-        let candidate_origins = candidate
-            .map(|oid| self.git.record::<Package>(oid, &package_path))
+        let candidate_origins = tree
+            .contains_key(&package_path)
+            .then(|| record::<Package>(candidate.path(), &directory, &package_path, "PACKAGE"))
             .transpose()?
             .map(|record| package_archive_origins(&record.upstream))
             .transpose()?
@@ -658,12 +708,12 @@ impl<D: Downloads> Inspection<'_, D> {
         let version_prefix = format!("{directory}/versions/");
         let mut sources = Vec::new();
         let mut status = [Status::Passed; 3];
-        for (path, oid) in tree.range(version_prefix.clone()..) {
+        for path in tree.range(version_prefix.clone()..).map(|(path, _)| path) {
             let Some(file) = path.strip_prefix(&version_prefix) else {
                 break;
             };
             if !file
-                .strip_suffix(".toml")
+                .strip_suffix(".star")
                 .is_some_and(naming::model::valid_version)
             {
                 continue;
@@ -672,15 +722,28 @@ impl<D: Downloads> Inspection<'_, D> {
             if !directly_changed && changes.patches.is_empty() {
                 continue;
             }
-            let version: Version = self.git.record(oid, path)?;
+            let version: Version = record(candidate.path(), &directory, path, "RECORD")?;
             let version_patches = version
                 .patches
                 .iter()
                 .map(|patch| {
-                    if patch.contains('/') || !patch.ends_with(".patch") {
+                    if patch.file.contains('/')
+                        || !patch.file.ends_with(".patch")
+                        || !is_hex(&patch.sha256, 64)
+                    {
                         return Err(format!("{path}: invalid patch name"));
                     }
-                    Ok(format!("{patch_prefix}{patch}"))
+                    let full = format!("{patch_prefix}{}", patch.file);
+                    let oid = tree
+                        .get(&full)
+                        .ok_or_else(|| format!("{path}: missing patch {full}"))?;
+                    if sha256_reader(self.git.blob(oid, PATCH_LIMIT)?.as_slice())
+                        .map_err(|e| e.to_string())?
+                        != patch.sha256
+                    {
+                        return Err(format!("{path}: patch hash does not match {full}"));
+                    }
+                    Ok(full)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             if !directly_changed
@@ -695,7 +758,10 @@ impl<D: Downloads> Inspection<'_, D> {
                     .into_iter()
                     .filter(|patch| directly_changed || changes.patches.contains(patch)),
             );
-            if version.source.url.starts_with("git+ssh://") {
+            let Some(source) = version.source else {
+                continue;
+            };
+            if source.url.starts_with("git+ssh://") {
                 note(
                     Err(Issue::failed("private_git_source")),
                     &mut status[0],
@@ -705,7 +771,7 @@ impl<D: Downloads> Inspection<'_, D> {
                 );
                 continue;
             }
-            let allowed = parse_url(&version.source.url)
+            let allowed = parse_url(&source.url)
                 .map_err(|_| Issue::failed("invalid_source_url"))
                 .and_then(|url| {
                     if !candidate_origins
@@ -717,8 +783,7 @@ impl<D: Downloads> Inspection<'_, D> {
                     if !origins.iter().any(|origin| matches_origin(origin, &url)) {
                         return Err(Issue::approval("source_origin_unapproved"));
                     }
-                    let digest = version
-                        .source
+                    let digest = source
                         .sha256
                         .ok_or_else(|| Issue::failed("invalid_source_sha256"))?;
                     sources.push((path, url, digest));
@@ -938,21 +1003,31 @@ mod tests {
 
         fn package_record(&self, origin: &str) {
             self.write(
-                "packages/de/demo/package.toml",
-                format!("[upstream]\nsources = [\"{origin}\"]\n").as_bytes(),
+                "packages/de/demo/package.star",
+                format!(
+                    "PACKAGE = {}\n",
+                    json!({"schema_version":1,"upstream":{"sources":[origin]}})
+                )
+                .as_bytes(),
             );
         }
 
         fn version(&self, url: &str, bytes: &[u8], patch: bool) {
             let patches = if patch {
-                "patches = [\"1-fix.patch\"]\n"
+                vec![
+                    json!({"file":"1-fix.patch","sha256":sha256_reader(b"patch bytes".as_slice()).unwrap()}),
+                ]
             } else {
-                ""
+                vec![]
             };
             let hash = sha256_reader(bytes).unwrap();
             self.write(
-                "packages/de/demo/versions/1.toml",
-                format!("{patches}[source]\nurl = \"{url}\"\nsha256 = \"{hash}\"\n").as_bytes(),
+                "packages/de/demo/versions/1.star",
+                format!(
+                    "RECORD = {}\n",
+                    json!({"schema_version":1,"patches":patches,"source":{"url":url,"sha256":hash}})
+                )
+                .as_bytes(),
             );
         }
 

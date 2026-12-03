@@ -1,5 +1,5 @@
 {
-  description = "vug: a declarative package manager and system builder";
+  description = "vug: declarative user environments from signed Nix closures";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "github:hercules-ci/flake-parts";

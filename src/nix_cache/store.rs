@@ -242,7 +242,7 @@ pub fn collect(
     Ok((kept, removed))
 }
 
-fn verify(path: &Path, entry: &NarInfo) -> Result<(), String> {
+pub(super) fn verify(path: &Path, entry: &NarInfo) -> Result<(), String> {
     let mut output = NarHash {
         hasher: Sha256::new(),
         remaining: entry.nar_size(),

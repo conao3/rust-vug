@@ -3,25 +3,13 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-const VERSION_PATH: &str = "packages/he/hello/versions/1.toml";
-const VERSION: &str = r#"
-version = "1"
-
-[source]
-url = "https://example.org/dist/hello-1.tar.gz"
-sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-
-[build]
-kind = "autotools"
-
-[dependencies]
-build = []
-run = []
-
-[check]
-enabled = true
-skip = []
-"#;
+const VERSION_PATH: &str = "packages/he/hello/versions/1.star";
+const VERSION: &str = r#"{
+  "schema_version": 1,
+  "version": "1",
+  "build": {"kind": "nix-output", "nix_system": "x86_64-linux",
+            "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567", "nix_attribute": ["hello"], "outputs": ["out"]}
+}"#;
 
 fn request(path: &str, before: Value, after: Value, targets: &[(u8, &str)]) -> Value {
     let identity = json!({
@@ -51,7 +39,7 @@ fn request(path: &str, before: Value, after: Value, targets: &[(u8, &str)]) -> V
 }
 
 fn blob(text: &str) -> Value {
-    json!({"mode": "100644", "text": text})
+    json!({"mode": "100644", "evaluated": serde_json::from_str::<Value>(text).unwrap()})
 }
 
 fn version_request(before: Value, after: Value) -> Value {
@@ -88,21 +76,17 @@ fn classifies_package_additions_and_compares_normalized_source() {
         "passed",
         "auto_merge",
     );
-    let explicitly_default = VERSION.replace("[build]", "strip-components = 1\n\n[build]");
-    assert_verdict(
-        &version_request(blob(VERSION), blob(&explicitly_default)),
-        "record_change",
-        "passed",
-        "auto_merge",
-    );
-    let changed = VERSION.replace("example.org", "mirror.example.org");
+    let mut source: Value = serde_json::from_str(VERSION).unwrap();
+    source["source"] = json!({"url": "https://example.org/dist/hello-1.tar.gz"});
+    let source = source.to_string();
+    let changed = source.replace("example.org", "mirror.example.org");
     for (before, after, reason) in [
-        (blob(VERSION), blob(&changed), "existing_source_changed"),
+        (blob(&source), blob(&changed), "existing_source_changed"),
         (blob(VERSION), Value::Null, "version_deleted"),
         (
             blob(VERSION),
-            blob(&VERSION.replace("enabled = true", "enabled = false")),
-            "tests_disabled",
+            blob(&VERSION.replace("nix-output", "overlay")),
+            "overlay_changed",
         ),
     ] {
         let report = assert_verdict(

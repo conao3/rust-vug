@@ -10,9 +10,9 @@ def isVersionFirstChar (c : Char) : Bool := c.isAlphanum
 def isVersionChar (c : Char) : Bool :=
   isVersionFirstChar c || c == '+' || c == '.' || c == '_' || c == '~' || c == '-'
 
-def tomlSuffix : List Char := ['.', 't', 'o', 'm', 'l']
+def starSuffix : List Char := ['.', 's', 't', 'a', 'r']
 
-def endsWithToml (l : List Char) : Bool := tomlSuffix.isSuffixOf l
+def endsWithStar (l : List Char) : Bool := starSuffix.isSuffixOf l
 
 def nameCharsOk : List Char → Bool
   | [] => false
@@ -24,11 +24,11 @@ def versionCharsOk : List Char → Bool
 
 def validName (s : String) : Bool :=
   let l := s.toList
-  nameCharsOk l && l.length ≤ 64 && l != ['.'] && l != ['.', '.'] && !endsWithToml l
+  nameCharsOk l && l.length ≤ 64 && l != ['.'] && l != ['.', '.'] && !endsWithStar l
 
 def validVersion (s : String) : Bool :=
   let l := s.toList
-  versionCharsOk l && l.length ≤ 64 && l != ['.'] && l != ['.', '.'] && !endsWithToml l
+  versionCharsOk l && l.length ≤ 64 && l != ['.'] && l != ['.', '.'] && !endsWithStar l
 
 def shard (name : String) : String :=
   match name.toList with
@@ -40,7 +40,7 @@ def packageDir (name : String) : String :=
   "packages/" ++ shard name ++ "/" ++ name
 
 def versionPath (name version : String) : String :=
-  packageDir name ++ "/versions/" ++ version ++ ".toml"
+  packageDir name ++ "/versions/" ++ version ++ ".star"
 
 -- helpers
 
@@ -187,7 +187,7 @@ theorem versionCharsOk_of_valid {l : List Char} (h : versionCharsOk l = true) :
 theorem validName_toList {s : String} (h : validName s = true) :
     ∀ c ∈ s.toList, isNameChar c = true := by
   have h0 : (nameCharsOk s.toList && s.toList.length ≤ 64 && s.toList != ['.'] &&
-      s.toList != ['.', '.'] && !endsWithToml s.toList) = true := h
+      s.toList != ['.', '.'] && !endsWithStar s.toList) = true := h
   rw [Bool.and_eq_true] at h0
   obtain ⟨h0, _⟩ := h0
   rw [Bool.and_eq_true] at h0
@@ -206,7 +206,7 @@ theorem validName_toList {s : String} (h : validName s = true) :
 theorem validVersion_toList {s : String} (h : validVersion s = true) :
     ∀ c ∈ s.toList, isVersionChar c = true := by
   have h0 : (versionCharsOk s.toList && s.toList.length ≤ 64 && s.toList != ['.'] &&
-      s.toList != ['.', '.'] && !endsWithToml s.toList) = true := h
+      s.toList != ['.', '.'] && !endsWithStar s.toList) = true := h
   rw [Bool.and_eq_true] at h0
   obtain ⟨h0, _⟩ := h0
   rw [Bool.and_eq_true] at h0
@@ -298,8 +298,8 @@ theorem packageDir_toList (s : String) :
 
 theorem versionPath_toList (n v : String) :
     (versionPath n v).toList =
-      (packageDir n).toList ++ "/versions/".toList ++ v.toList ++ ".toml".toList := by
-  have e : versionPath n v = (packageDir n ++ "/versions/" ++ v ++ ".toml") := rfl
+      (packageDir n).toList ++ "/versions/".toList ++ v.toList ++ ".star".toList := by
+  have e : versionPath n v = (packageDir n ++ "/versions/" ++ v ++ ".star") := rfl
   rw [e, String.toList_append, String.toList_append, String.toList_append]
 
 theorem packageDir_toList_inj {a b : String} (ha : validName a = true) (hb : validName b = true)
@@ -406,11 +406,11 @@ theorem versionPath_inj {a b v w : String}
     (h : versionPath a v = versionPath b w) : a = b ∧ v = w := by
   have hna := validName_toList_ne_nil ha
   have hnb := validName_toList_ne_nil hb
-  have heq : (packageDir a).toList ++ "/versions/".toList ++ v.toList ++ ".toml".toList =
-      (packageDir b).toList ++ "/versions/".toList ++ w.toList ++ ".toml".toList := by
+  have heq : (packageDir a).toList ++ "/versions/".toList ++ v.toList ++ ".star".toList =
+      (packageDir b).toList ++ "/versions/".toList ++ w.toList ++ ".star".toList := by
     have h0 := congrArg String.toList h
     rwa [versionPath_toList, versionPath_toList] at h0
-  rw [List.append_left_inj ".toml".toList] at heq
+  rw [List.append_left_inj ".star".toList] at heq
   rw [List.append_eq_append_iff] at heq
   rcases heq with ⟨t, h1, h2⟩ | ⟨t, h1, h2⟩
   · -- h1 : PDb ++ S = (PDa ++ S) ++ t ; h2 : v.tl = t ++ w.tl
@@ -495,19 +495,19 @@ theorem packageDir_no_prefix {a b v : String}
   conv at hu' => lhs; rw [List.append_assoc, List.append_assoc]
   conv at hu' => rhs; rw [List.append_assoc]
   have hu'' : (packageDir b).toList ++ ("/versions/".toList ++
-      (v.toList ++ ".toml".toList)) = (packageDir a).toList ++ '/' :: u := hu'
+      (v.toList ++ ".star".toList)) = (packageDir a).toList ++ '/' :: u := hu'
   rw [List.append_eq_append_iff] at hu''
   rcases hu'' with ⟨t, h1, h2⟩ | ⟨t, h1, h2⟩
   · -- h1 : PDa = PDb ++ t ; h2 : S ++ (v.tl ++ T) = t ++ '/' :: u
     have tsuf : t <:+ a.toList := packageDir_suffix hnb hna h1
     have tnoslash := validName_suffix_no_slash ha tsuf
-    have tpre : t <+: "/versions/".toList ++ (v.toList ++ ".toml".toList) := ⟨'/' :: u, h2.symm⟩
+    have tpre : t <+: "/versions/".toList ++ (v.toList ++ ".star".toList) := ⟨'/' :: u, h2.symm⟩
     have ht0 : t = [] := by
       by_cases hne' : t = []
       · exact hne'
       · have hmem : '/' ∈ t := by
           obtain ⟨r, hr⟩ := tpre
-          have hcons : '/' :: ("versions/".toList ++ (v.toList ++ ".toml".toList)) = t ++ r :=
+          have hcons : '/' :: ("versions/".toList ++ (v.toList ++ ".star".toList)) = t ++ r :=
             hr.symm
           exact prefix_slash_mem hcons hne'
         exact absurd rfl (tnoslash '/' hmem)
@@ -538,7 +538,7 @@ theorem validName_upper : validName "Hello" = false := by decide
 
 theorem validName_slash : validName "a/b" = false := by decide
 
-theorem validName_toml_suffix : validName "a.toml" = false := by decide
+theorem validName_star_suffix : validName "a.star" = false := by decide
 
 theorem validName_dot : validName "." = false := by decide
 
@@ -568,7 +568,7 @@ theorem validVersion_tilde : validVersion "1~2" = true := by decide
 
 theorem validVersion_empty : validVersion "" = false := by decide
 
-theorem validVersion_toml_suffix : validVersion "1.toml" = false := by decide
+theorem validVersion_star_suffix : validVersion "1.star" = false := by decide
 
 theorem validVersion_slash : validVersion "a/b" = false := by decide
 
@@ -601,6 +601,6 @@ theorem packageDir_hello : packageDir "hello" = "packages/he/hello" := rfl
 theorem packageDir_single : packageDir "r" = "packages/r_/r" := rfl
 
 theorem versionPath_hello :
-    versionPath "hello" "2.12.2" = "packages/he/hello/versions/2.12.2.toml" := rfl
+    versionPath "hello" "2.12.2" = "packages/he/hello/versions/2.12.2.star" := rfl
 
 end model
