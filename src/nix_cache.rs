@@ -263,6 +263,18 @@ pub fn parse_hash(value: &str) -> Result<String, String> {
     }
 }
 
+pub fn normalize_nar_hash(value: &str) -> Result<String, String> {
+    let Some(sri) = value.strip_prefix("sha256-") else {
+        return parse_hash(value);
+    };
+    let digest: [u8; 32] = BASE64_STANDARD
+        .decode(sri)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| format!("invalid SHA-256 SRI hash: {value:?}"))?;
+    Ok(nix_hash(&digest))
+}
+
 fn nix_hash(digest: &[u8; 32]) -> String {
     let mut result = String::from("sha256:");
     for digit in (0..52).rev() {

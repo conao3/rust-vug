@@ -332,7 +332,7 @@ fn daemon_verify(object: &Object) -> Result<(), E> {
     let result = info
         .get(object.path.as_str())
         .ok_or_else(|| Failure::io("Nix DB has no metadata for realized path"))?;
-    let normalized = normalize_nar_hash(&result.nar_hash)?;
+    let normalized = vug::nix_cache::normalize_nar_hash(&result.nar_hash).map_err(Failure::io)?;
     let refs = object
         .references
         .iter()
@@ -351,31 +351,6 @@ fn daemon_verify(object: &Object) -> Result<(), E> {
         )));
     }
     Ok(())
-}
-
-fn normalize_nar_hash(hash: &str) -> Result<String, E> {
-    if vug::nix_cache::parse_hash(hash).is_ok() {
-        return Ok(hash.to_owned());
-    }
-    let normalized = command(
-        "nix",
-        &[
-            "--extra-experimental-features",
-            "nix-command",
-            "hash",
-            "convert",
-            "--to",
-            "nix32",
-            hash,
-        ],
-    )?;
-    let normalized = normalized.trim();
-    let normalized = if normalized.starts_with("sha256:") {
-        normalized.to_owned()
-    } else {
-        format!("sha256:{normalized}")
-    };
-    vug::nix_cache::parse_hash(&normalized).map_err(Failure::io)
 }
 
 pub fn unix_exit(status: ExitStatus) -> i32 {

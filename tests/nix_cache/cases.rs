@@ -8,6 +8,16 @@ const DEP: &str = "/nix/store/00000000000000000000000000000000-dep";
 const ROOT_NAR: &str = "nar/root.nar.zst";
 const DEP_NAR: &str = "nar/dep.nar.zst";
 
+#[test]
+fn normalizes_daemon_nar_hashes_without_an_external_command() {
+    let nix32 = "sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s";
+    let sri = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+    assert_eq!(normalize_nar_hash(sri).unwrap(), nix32);
+    assert_eq!(normalize_nar_hash(nix32).unwrap(), nix32);
+    assert!(normalize_nar_hash("sha256-YWJj").is_err());
+    assert!(normalize_nar_hash("sha256-!").is_err());
+}
+
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[0x42; 32])
 }
