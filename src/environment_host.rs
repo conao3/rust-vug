@@ -106,6 +106,9 @@ pub fn command(program: &str, args: &[&str]) -> Result<String, E> {
 }
 
 pub fn bwrap() -> Result<PathBuf, E> {
+    if let Some(path) = option_env!("VUG_BWRAP") {
+        return Ok(PathBuf::from(path));
+    }
     if option_env!("VUG_BUNDLED_BWRAP").is_none() {
         return Ok(PathBuf::from("bwrap"));
     }
@@ -118,6 +121,10 @@ pub fn bwrap() -> Result<PathBuf, E> {
         ));
     }
     Ok(path)
+}
+
+pub fn nix() -> &'static str {
+    option_env!("VUG_NIX").unwrap_or("nix")
 }
 
 pub fn systemd_launch(
@@ -249,7 +256,7 @@ pub fn pin_objects(
                 let pin = pin
                     .to_str()
                     .ok_or_else(|| Failure::invalid("non-UTF-8 root path"))?;
-                let result = Command::new("nix-store")
+                let result = Command::new(option_env!("VUG_NIX_STORE").unwrap_or("nix-store"))
                     .args([
                         "--store",
                         "daemon",
@@ -310,7 +317,7 @@ struct PathInfo {
 
 fn daemon_verify(object: &Object) -> Result<(), E> {
     let info = command(
-        "nix",
+        nix(),
         &[
             "--extra-experimental-features",
             "nix-command",

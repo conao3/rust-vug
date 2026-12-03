@@ -336,7 +336,13 @@ fn from_dir(host: &Host, id: &str, recover: bool, wait: bool) -> Result<(Value, 
     } else {
         None
     };
-    let settings = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"];
+    let settings = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "PATH",
+    ];
     let pairs: Vec<_> = settings
         .into_iter()
         .filter_map(|k| std::env::var_os(k).map(|p| (k, PathBuf::from(p))))

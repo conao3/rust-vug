@@ -288,7 +288,10 @@ pub fn doctor_command(args: &DoctorArgs) -> Output {
         .map(|i| i.declaration.profile.store_backend)
     {
         Ok(Backend::NixDaemon) => {
-            match host::command("nix", &["store", "info", "--store", "daemon", "--json"]) {
+            match host::command(
+                host::nix(),
+                &["store", "info", "--store", "daemon", "--json"],
+            ) {
                 Ok(info) => match serde_json::from_str::<Value>(&info)
                     .ok()
                     .and_then(|v| v["trusted"].as_bool())
