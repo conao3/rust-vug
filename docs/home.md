@@ -40,7 +40,7 @@ Planning and applying check that the declaration matches the local host.
 | `vug home plan > plan.json` | Observe owned files and affected units; save a read-only plan. |
 | `vug home apply --plan plan.json [--wait]` | Recheck under the operation lock, acquire and pin the closure, then apply. |
 | `vug home status --operation UUID` | Inspect the operation, outcome and recovery status. |
-| `vug home status --profile demo` | Inspect the active generation and pending operations. |
+| `vug home status --profile demo` | Inspect the active generation, pending operations, and deferred units. |
 | `vug home rollback --generation 1 > rollback.json` | Plan a return to a retained generation. Apply this plan separately. |
 | `vug home recover --operation UUID [--wait]` | Retry guarded restoration after an interrupted or uncertain operation. |
 | `vug home dev -- PROGRAM ARGS` | Run with the active generation on PATH and lease it. |
@@ -56,6 +56,21 @@ owner. `tmux-server.service` is protected even when not named in trust
 configuration. After an uncertain unit job, inspect the operation and the
 user manager before attempting recovery.
 
+For a unit with `restart_policy = "next-login"`, the active definition stays
+in place until a new login for the profile UID. The generated user service
+listens to logind, ignores sessions already present when the change was
+queued, and makes and rechecks a fresh plan from the saved inputs. If those
+inputs have changed, run `home plan` and apply it again. A protected unit is
+never activated by the login service. Linger alone is not a login.
+
+For unit credentials, list declaration secret IDs in the unit's
+`credentials` array. Each secret names an encrypted YAML input relative
+to the declaration and a `key` path into the document. Include SOPS as a
+fixed `runtime.sops` in the signed lock, and set `sops_age_key_file` in
+`trust.toml` to an absolute path to a private, UID-owned age key file.
+Vug retains the encrypted inputs with the generation, checks decryption
+before switching, and starts a oneshot service to deliver the selected
+values via systemd `LoadCredential` from the private runtime directory.
+
 The client consumes signed locks; it does not generate them. Command-scoped
-FHS is not enabled. Credentialed units are rejected; `next-login` changes
-are held but not automatically promoted at login.
+FHS is not enabled.

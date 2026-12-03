@@ -13,6 +13,7 @@ use vug::starlark::lowercase_hex;
 use crate::environment::{self as env, Checked, E, Failure, Host, Manifest, Plan};
 use crate::environment_files::{self as files, Leaf};
 use crate::environment_host::{self as host, UnitState};
+use crate::environment_login::{self, Session, Stamp};
 use crate::environment_units as units;
 
 #[derive(Deserialize, Serialize)]
@@ -35,6 +36,8 @@ struct Status {
     boot_id: String,
     #[serde(default)]
     recovery_attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login_invocation: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,7 +111,7 @@ fn new_id() -> Result<String, E> {
     ))
 }
 
-fn boot_id() -> Result<String, E> {
+pub fn boot_id() -> Result<String, E> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(Failure::io)?
         .trim()
@@ -170,6 +173,11 @@ impl Operation {
                     detail: Value::Null,
                     boot_id: boot_id()?,
                     recovery_attempt: 0,
+                    login_invocation: plan
+                        .fixed
+                        .login
+                        .as_ref()
+                        .and_then(|_| std::env::var("INVOCATION_ID").ok()),
                 },
                 0,
             )
@@ -240,12 +248,21 @@ fn read_events(dir: &Path) -> Result<Vec<Event>, E> {
 fn read_status(host: &Host, dir: &Path) -> Result<Status, E> {
     let mut status: Status = env::read_json(&dir.join("status.json"))?;
     if !status.terminal() {
-        let unit = format!("vug-apply-{}.service", status.operation_id);
+        let unit = if status.login_invocation.is_some() {
+            environment_login::watcher_name(&status.profile)
+        } else {
+            format!("vug-apply-{}.service", status.operation_id)
+        };
+        let unit = UnitState::fetch(&unit)?;
         if status.boot_id != boot_id()?
             || !matches!(
-                UnitState::fetch(&unit)?.get("ActiveState"),
+                unit.get("ActiveState"),
                 "active" | "activating" | "reloading"
             )
+            || status
+                .login_invocation
+                .as_ref()
+                .is_some_and(|id| id != unit.get("InvocationID"))
         {
             status = env::read_json(&dir.join("status.json"))?;
             if !status.terminal() {
@@ -288,6 +305,10 @@ pub fn status(host: &Host, operation: Option<&str>, profile: Option<&str>) -> Re
     }
     let id = profile.ok_or_else(|| Failure::invalid("profile or operation is required"))?;
     let current = host.current(id)?;
+    let deferred = current
+        .map(|n| env::manifest(host, id, n).map(|m| m.deferred_units))
+        .transpose()?
+        .unwrap_or_default();
     let operations: Vec<_> = workers(host)?
         .into_iter()
         .map(|(_, s)| s)
@@ -298,7 +319,7 @@ pub fn status(host: &Host, operation: Option<&str>, profile: Option<&str>) -> Re
         .filter(|s| !s.terminal() || s.state == "needs_recovery")
         .collect();
     Ok(
-        json!({"schema_version":1, "profile":id, "active_generation":current, "latest":operations.last(), "pending":pending}),
+        json!({"schema_version":1, "profile":id, "active_generation":current, "latest":operations.last(), "pending":pending, "deferred_units":deferred}),
     )
 }
 
@@ -386,15 +407,45 @@ fn fixed_worker() -> Result<PathBuf, E> {
 
 pub fn apply(host: &Host, path: &Path, wait: bool) -> Result<(Value, i32), E> {
     let plan = Plan::load(path)?;
+    if plan.fixed.login.is_some() {
+        return Err(Failure::invalid(
+            "login plans can only be executed by the login watcher",
+        ));
+    }
     plan.check_host(host)?;
     host::require_linger(&host.ctx.user)?;
     fixed_worker()?;
     host.initialize()?;
+    let id = save_plan(host, &plan)?;
+    from_dir(host, &id, false, wait)
+}
+
+fn save_plan(host: &Host, plan: &Plan) -> Result<String, E> {
     let id = new_id()?;
     let dir = host.state.join("operations").join(&id);
     files::private_dir(&dir, host.uid, true)?;
-    env::save_json(&dir.join("plan.json"), &plan)?;
-    from_dir(host, &id, false, wait)
+    env::save_json(&dir.join("plan.json"), plan)?;
+    Ok(id)
+}
+
+pub fn login(host: &Host, profile: &str, session: &Session) -> Result<(), E> {
+    let _guard = host.exclusive()?;
+    let Some(n) = host.current(profile)? else {
+        return Ok(());
+    };
+    let Some(pending) = env::manifest(host, profile, n)?.pending_login else {
+        return Ok(());
+    };
+    if !pending.accepts(session) || !environment_login::claim(host, profile, session)? {
+        return Ok(());
+    }
+    let plan = env::login_plan(host, &pending, session)?;
+    if plan.id() != profile {
+        return Err(Failure::preconditions("deferred profile changed"));
+    }
+    let id = save_plan(host, &plan)?;
+    run(host, &mut Operation::load(host, &id, false)?)?;
+    Ok(())
 }
 
 pub fn recover(host: &Host, id: &str, wait: bool) -> Result<(Value, i32), E> {
@@ -414,14 +465,19 @@ pub fn worker(host: &Host, id: &str, recover: bool) -> Result<i32, E> {
             .checked_add(1)
             .ok_or_else(|| Failure::invalid("recovery attempt counter exhausted"))?;
         op.status.boot_id = boot_id()?;
+        op.status.login_invocation = None;
         op.phase("running", "recovering")?;
         let error = Failure::io("recovering an interrupted operation");
         return finish(host, &mut op, Err(error), true);
     }
+    run(host, &mut op)
+}
+
+fn run(host: &Host, op: &mut Operation) -> Result<i32, E> {
     op.snapshot()?;
-    let result = perform(host, &mut op);
+    let result = perform(host, op);
     let switched = matches!(op.status.phase.as_str(), "switching" | "unit_actions");
-    finish(host, &mut op, result, switched)
+    finish(host, op, result, switched)
 }
 
 fn finish(
@@ -466,7 +522,7 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     {
         return Err(Failure::invalid("another operation requires recovery"));
     }
-    let (plan, checked, target) = op.plan.reload(host, false)?;
+    let (plan, checked, mut target) = op.plan.reload(host, false)?;
     if let Some(n) = plan.fixed.from_generation {
         verify_roots(host, plan.id(), n, &env::manifest(host, plan.id(), n)?)?;
     }
@@ -508,6 +564,17 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     op.phase("running", "prepared")?;
     op.phase("running", "rechecking")?;
     op.plan.reload(host, plan.kind == "apply")?;
+    if plan.kind == "apply"
+        && let Some(pending) = &mut target.pending_login
+    {
+        pending.enqueued = Some(Stamp::now()?);
+        op.action("login-deferral", || {
+            env::save_read_only(
+                &generation.join("manifest.json"),
+                &serde_json::to_vec(&target).map_err(Failure::io)?,
+            )
+        })?;
+    }
     op.phase("running", "switching")?;
     op.action("current", || switch_current(host, &plan, false))?;
     for file in &plan.fixed.files {

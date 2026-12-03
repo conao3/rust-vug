@@ -63,21 +63,7 @@ pub fn definition(
     let mut config = format!(
         "[Service]\nType=oneshot\nUMask=0077\nLimitCORE=0\nTimeoutStartSec=30s\nExecStart={exec}\n"
     );
-    for (key, path) in [
-        ("HOME", host.home.as_path()),
-        (
-            "XDG_CONFIG_HOME",
-            host.trust.parent().unwrap().parent().unwrap(),
-        ),
-        ("XDG_STATE_HOME", host.state.parent().unwrap()),
-        (
-            "XDG_DATA_HOME",
-            host.store.parent().unwrap().parent().unwrap(),
-        ),
-    ] {
-        let setting = units::escaped(&format!("{key}={}", path.display()));
-        writeln!(config, "Environment={setting}").unwrap();
-    }
+    units::fixed_environment(host, &mut config);
     if profile.store_backend == Backend::VugOwned {
         units::bind_outputs(
             host,

@@ -378,6 +378,7 @@ impl Declaration {
             check(
                 unit_name(name)
                     && !name.starts_with("vug-credentials-")
+                    && !name.starts_with("vug-login-")
                     && has_output(&unit.package, &unit.output)
                     && executable_and_args(&unit.executable, &unit.args)
                     && unit

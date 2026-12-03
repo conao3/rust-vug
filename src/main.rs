@@ -11,6 +11,8 @@ mod environment_host;
 #[cfg(target_os = "linux")]
 mod environment_lock;
 #[cfg(target_os = "linux")]
+mod environment_login;
+#[cfg(target_os = "linux")]
 mod environment_operation;
 #[cfg(target_os = "linux")]
 mod environment_units;
@@ -431,6 +433,25 @@ fn print_environment(
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__home-login-watch")
+    {
+        unsafe { libc::umask(0o077) };
+        let result = std::env::args()
+            .nth(2)
+            .ok_or_else(|| environment::Failure::invalid("profile is required"))
+            .and_then(|profile| {
+                environment::Host::local()
+                    .and_then(|host| environment_login::watch(&host, &profile))
+            });
+        if let Err(err) = result {
+            eprintln!("{}", err.message);
+            std::process::exit(err.exit);
+        }
+        std::process::exit(0);
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os()
         .nth(1)

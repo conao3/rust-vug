@@ -124,7 +124,9 @@ if [ -L "$link" ]; then
 else
   printf 'LoadState=not-found\n'
 fi
-if [ -f "$root/invocation" ]; then
+if [ "${name#vug-credentials-}" != "$name" ]; then
+  printf 'ActiveState=inactive\n'
+elif [ -f "$root/invocation" ]; then
   printf 'ActiveState=active\nInvocationID=%s\n' "$(cat "$root/invocation")"
 else
   printf 'ActiveState=inactive\n'
@@ -190,6 +192,10 @@ def configure(ctx):
     }
 
     fn write_lock(&self, origin: &str) {
+        self.write_lock_with_sops(origin, false);
+    }
+
+    fn write_lock_with_sops(&self, origin: &str, sops: bool) {
         let raw = vug::starlark::declaration(&self.path("vug.star"), &self.ctx)
             .unwrap()
             .value;
@@ -210,12 +216,15 @@ def configure(ctx):
         } else {
             json!({"demo":{"attr":["hello"],"outputs":{"out":{"store_path":path}}}})
         };
-        let lock = json!({
+        let mut lock = json!({
             "schema_version": 1, "declaration_digest": declaration_digest, "lock_key_name": "fixture-lock",
             "eval": {"nixpkgs_rev": REVISION, "system":"x86_64-linux", "allow_unfree":false,"permitted_insecure":[],"overlays_digest":overlays_digest},
             "attributes": attributes, "runtime":{"vug":{"store_path":path,"executable":"bin/vug"}},
             "closure":{(path.as_str()):{"nar_hash":hash,"nar_size":nar_size,"references":[],"substituter_hint":origin,"verified_key_name":"fixture-cache","nar_signature":nar_signature}}
         });
+        if sops {
+            lock["runtime"]["sops"] = json!({"store_path":path,"executable":"bin/sops"});
+        }
         let lock_digest = digest(&lock).unwrap();
         let lock_signature = BASE64_STANDARD.encode(
             self.key
@@ -228,6 +237,11 @@ def configure(ctx):
             format!(
                 "[attributes.demo]\nattr = [\"hello\"]\n[attributes.demo.outputs.out]\nstore_path = \"{path}\""
             )
+        };
+        let sops = if sops {
+            format!("[runtime.sops]\nstore_path = \"{path}\"\nexecutable = \"bin/sops\"")
+        } else {
+            String::new()
         };
         fs::write(
             self.path("vug.lock"),
@@ -248,6 +262,7 @@ overlays_digest = "{overlays_digest}"
 [runtime.vug]
 store_path = "{path}"
 executable = "bin/vug"
+{sops}
 [closure."{path}"]
 nar_hash = "{hash}"
 nar_size = {nar_size}
@@ -303,6 +318,106 @@ fn empty_nar() -> Vec<u8> {
         nar.resize(nar.len().next_multiple_of(8), 0);
     }
     nar
+}
+
+#[test]
+fn credentials_require_a_locked_sops_and_a_private_key_before_switch() {
+    let f = Fixture::with_unit();
+    let (output, _) = f.perform(&f.plan(), 1);
+    assert!(output.status.success(), "{output:?}");
+    let path = f.path("vug.star");
+    let declaration = fs::read_to_string(&path).unwrap();
+    let declaration = declaration
+        .replace("\"args\": [\"one\"]", "\"args\": [\"one\"], \"credentials\": [\"payload\"]")
+        .replace(
+            "        \"units\":",
+            "        \"secrets\": {\"payload\": {\"sops_file\": \"fixture.sops.yaml\", \"key\": [\"payload\"]}},\n        \"units\":",
+        );
+    fs::write(path, declaration).unwrap();
+    fs::write(f.path("fixture.sops.yaml"), "payload: ENC[fixture]\n").unwrap();
+    f.write_lock("https://fixture.invalid");
+    let result = f.cmd(&["home", "plan"]);
+    assert_eq!(result.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fixed sops runtime"));
+
+    f.write_lock_with_sops("https://fixture.invalid", true);
+    let (output, status) = f.perform(&f.plan(), 2);
+    assert_eq!(output.status.code(), Some(254));
+    assert_eq!(status["state"], "aborted");
+    assert_eq!(status["active_generation"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sops_age_key_file"));
+}
+
+#[test]
+fn next_login_preserves_the_old_definition_and_excludes_protected_units() {
+    let f = Fixture::with_unit();
+    let (output, _) = f.perform(&f.plan(), 1);
+    assert!(output.status.success(), "{output:?}");
+    let link = f.path("home/.config/systemd/user/vug-demo.service");
+    let before = fs::read_link(&link).unwrap();
+    f.unit("vug-demo.service", "two", "next-login", false);
+    let (output, status) = f.perform(&f.plan(), 2);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(status["active_generation"], 2);
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+    let manifest = |generation| -> Value {
+        serde_json::from_slice(
+            &fs::read(f.path(&format!(
+                "state/vug/profiles/fixture/generations/{generation}/manifest.json"
+            )))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        manifest(2)["deferred_units"]["vug-demo.service"],
+        "next-login"
+    );
+    assert_eq!(
+        manifest(2)["pending_login"]["names"],
+        json!(["vug-demo.service"])
+    );
+    assert!(manifest(2)["pending_login"]["enqueued"].is_object());
+
+    f.unit("vug-demo.service", "three", "next-login", true);
+    let plan = f.cmd(&["home", "plan", "--allow-protected", "vug-demo.service"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let (output, status) = f.perform(&plan.stdout, 3);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(status["active_generation"], 3);
+    assert_eq!(
+        manifest(3)["deferred_units"]["vug-demo.service"],
+        "next-login"
+    );
+    assert!(manifest(3)["pending_login"].is_null());
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+
+    f.unit("vug-demo.service", "four", "next-login", false);
+    let plan = f.cmd(&["home", "plan"]);
+    assert_eq!(plan.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&plan.stderr).contains("protected unit denied"));
+}
+
+#[test]
+fn rollback_restores_the_retained_unit_set_without_deferring() {
+    let f = Fixture::with_unit();
+    f.write_declaration(&f.ctx.host);
+    f.write_lock("https://fixture.invalid");
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+
+    f.unit("vug-demo.service", "one", "restart", false);
+    assert!(f.perform(&f.plan(), 2).0.status.success());
+    f.unit("vug-demo.service", "one", "next-login", false);
+    assert!(f.perform(&f.plan(), 3).0.status.success());
+    let plan = f.cmd(&["home", "rollback", "--generation", "1"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let (output, status) = f.perform(&plan.stdout, 4);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(status["active_generation"], 1);
+    assert!(
+        !f.path("home/.config/systemd/user/vug-demo.service")
+            .is_symlink()
+    );
 }
 
 fn nix32(bytes: &[u8]) -> String {

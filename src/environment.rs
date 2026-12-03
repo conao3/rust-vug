@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vug::declaration::{Backend, Declaration, Kind, overlaps};
+use vug::declaration::{Backend, Declaration, Kind, RestartPolicy, overlaps};
 use vug::nix_cache::signed::Object;
 use vug::starlark::{Context, digest, identifier, read_beneath, sha256};
 
 use crate::environment_files::{self as files, Leaf, Snapshot};
 use crate::environment_host as host;
 use crate::environment_lock::{Lock, Trust, read_file};
+use crate::environment_login::{self as login, Pending, Session};
 use crate::environment_units::{self as units, ManagedUnit, UnitPlan};
 
 pub type E = Failure;
@@ -175,9 +176,9 @@ fn init_private(path: &Path, uid: u32) -> Result<(), E> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inputs {
-    declaration: PathBuf,
+    pub declaration: PathBuf,
     loaded_modules: Vec<PathBuf>,
-    lock: PathBuf,
+    pub lock: PathBuf,
 }
 
 pub struct Checked {
@@ -314,6 +315,8 @@ pub struct Fixed {
     outputs: Vec<Output>,
     pub files: Vec<FilePlan>,
     pub units: Vec<UnitPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Session>,
     preconditions_scope: Scope,
     preconditions: String,
 }
@@ -361,6 +364,10 @@ pub struct Manifest {
     #[serde(default)]
     secret_hashes: BTreeMap<String, String>,
     pub units: BTreeMap<String, ManagedUnit>,
+    #[serde(default)]
+    pub deferred_units: BTreeMap<String, RestartPolicy>,
+    #[serde(default)]
+    pub pending_login: Option<Pending>,
 }
 
 impl Plan {
@@ -373,6 +380,8 @@ impl Plan {
             || plan.state != "ready"
             || plan.code.is_some()
             || plan.fixed.to_generation == 0
+            || (plan.fixed.login.is_some()
+                && (!plan.fixed.forward || !plan.fixed.allow_protected.is_empty()))
             || !matches!(
                 (plan.kind.as_str(), plan.fixed.forward),
                 ("apply", true) | ("rollback", false)
@@ -400,12 +409,16 @@ impl Plan {
             Some(&self.fixed.inputs.lock),
         )?;
         let rollback = (!self.fixed.forward).then_some(self.fixed.to_generation);
+        if let Some(session) = &self.fixed.login {
+            login::revalidate(host, session)?;
+        }
         let (current, manifest) = make_plan(
             host,
             &checked,
             rollback,
             self.fixed.allow_protected.clone(),
             reserved.then_some(self.fixed.to_generation),
+            self.fixed.login.as_ref(),
         )?;
         if current.plan_id != self.plan_id || current.fixed != self.fixed {
             return Err(Failure::preconditions(
@@ -429,7 +442,16 @@ pub fn plan(
     if len != allow.len() {
         return Err(Failure::invalid("duplicate protected-unit override"));
     }
-    Ok(make_plan(host, &checked, rollback, allow, None)?.0)
+    Ok(make_plan(host, &checked, rollback, allow, None, None)?.0)
+}
+
+pub fn login_plan(host: &Host, pending: &Pending, session: &Session) -> Result<Plan, E> {
+    let checked = Checked::load(
+        host,
+        &pending.inputs.declaration,
+        Some(&pending.inputs.lock),
+    )?;
+    Ok(make_plan(host, &checked, None, BTreeSet::new(), None, Some(session))?.0)
 }
 
 fn make_plan(
@@ -438,6 +460,7 @@ fn make_plan(
     rollback: Option<u64>,
     allow: BTreeSet<String>,
     reservation: Option<u64>,
+    session: Option<&Session>,
 ) -> Result<(Plan, Manifest), E> {
     let profile = &checked.declaration.profile;
     let id = &profile.id;
@@ -452,7 +475,7 @@ fn make_plan(
     }
     let generating = rollback.is_none();
     let dir = host.generation(id, to)?;
-    let (mut target, built) = if generating {
+    let (mut target, mut built) = if generating {
         (
             Manifest {
                 declaration: checked.declaration.clone(),
@@ -476,6 +499,8 @@ fn make_plan(
                     .map(|(id, secret)| (id.clone(), sha256(&checked.data[&secret.sops_file])))
                     .collect(),
                 units: BTreeMap::new(),
+                deferred_units: BTreeMap::new(),
+                pending_login: None,
             },
             units::build(host, checked, to)?,
         )
@@ -497,6 +522,45 @@ fn make_plan(
         let built = target.units.clone();
         (target, built)
     };
+    let watcher = login::watcher_name(id);
+    let mut promote = BTreeSet::new();
+    let input_digest = digest(&(&checked.hashes, &checked.trust)).map_err(Failure::invalid)?;
+    if let Some(session) = session {
+        let old = old
+            .as_ref()
+            .ok_or_else(|| Failure::preconditions("no active generation"))?;
+        let pending = old
+            .pending_login
+            .as_ref()
+            .filter(|p| {
+                p.inputs == checked.inputs && p.input_digest == input_digest && p.accepts(session)
+            })
+            .ok_or_else(|| Failure::preconditions("deferred inputs or login changed"))?;
+        promote.clone_from(&pending.names);
+        let desired = built;
+        built = old.units.clone();
+        for name in &promote {
+            if let Some(unit) = desired.get(name) {
+                built.insert(name.clone(), unit.clone());
+            } else {
+                built.remove(name);
+            }
+        }
+        target.deferred_units = old
+            .deferred_units
+            .iter()
+            .filter(|(name, _)| !promote.contains(*name))
+            .map(|(name, policy)| (name.clone(), *policy))
+            .collect();
+    } else if generating
+        && (old.as_ref().is_some_and(|m| m.units.contains_key(&watcher))
+            || built
+                .values()
+                .chain(old.iter().flat_map(|m| m.units.values()))
+                .any(|unit| unit.policy == RestartPolicy::NextLogin))
+    {
+        built.insert(watcher.clone(), login::watcher(host, checked, to)?);
+    }
     let mut file_plans = vec![];
     let old_files = old.as_ref().map(|m| &m.files);
     let keys = old_files
@@ -554,11 +618,66 @@ fn make_plan(
     let (unit_plans, active, seen) = units::plan(
         host,
         &checked.trust,
-        old.as_ref().map(|m| &m.units),
+        old.as_ref(),
         built,
         &allow,
+        &promote,
+        !generating,
     )?;
     target.units = active;
+    if generating && session.is_none() {
+        target.deferred_units = unit_plans
+            .iter()
+            .filter_map(|u| u.deferred_policy.map(|p| (u.name.clone(), p)))
+            .collect();
+        let names = unit_plans
+            .iter()
+            .filter(|u| !u.protected && u.deferred_policy == Some(RestartPolicy::NextLogin))
+            .map(|u| u.name.clone())
+            .collect::<BTreeSet<_>>();
+        if !names.is_empty() {
+            target.pending_login = Some(Pending {
+                names,
+                inputs: checked.inputs.clone(),
+                input_digest,
+                enqueued: None,
+            });
+        }
+    }
+    if old.as_ref().is_some_and(|m| m.units.contains_key(&watcher))
+        || target.units.contains_key(&watcher)
+    {
+        let path = login::want_path(id);
+        let present = Leaf::Symlink(PathBuf::from("..").join(&watcher));
+        let before = files::snapshot(&host.home, &path)?;
+        let expected = if old.as_ref().is_some_and(|m| m.units.contains_key(&watcher)) {
+            present.clone()
+        } else {
+            Leaf::Missing
+        };
+        if before.backup || before.leaf != expected {
+            return Err(Failure::collision(&path, before.leaf.owner(None)));
+        }
+        let after = if target.units.contains_key(&watcher) {
+            present
+        } else {
+            Leaf::Missing
+        };
+        file_plans.push(FilePlan {
+            path,
+            owner: "vug".into(),
+            action: if before.leaf == after {
+                "none"
+            } else if after == Leaf::Missing {
+                "remove"
+            } else {
+                "create"
+            }
+            .into(),
+            before,
+            after,
+        });
+    }
     let outputs = target
         .lock
         .attributes
@@ -600,6 +719,7 @@ fn make_plan(
         outputs,
         files: file_plans,
         units: unit_plans,
+        login: session.cloned(),
         preconditions_scope: scope,
         preconditions,
     };
@@ -716,7 +836,7 @@ pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
     for (name, unit) in &manifest.units {
         let dir = host.generation(id, unit.generation)?;
         let entry = Path::new("units").join(name);
-        if !vug::declaration::unit_name(name)
+        if !(vug::declaration::unit_name(name) || *name == login::watcher_name(id))
             || unit.path != dir.join(&entry)
             || read_beneath(&dir, &entry, 16 * 1024 * 1024).map_err(Failure::preconditions)?
                 != unit.config.as_bytes()

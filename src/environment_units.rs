@@ -17,14 +17,14 @@ pub struct ManagedUnit {
     pub generation: u64,
     pub path: PathBuf,
     pub config: String,
-    start: Vec<String>,
-    reload: Vec<String>,
+    pub start: Vec<String>,
+    pub reload: Vec<String>,
     #[serde(default)]
     pub credentials: Vec<String>,
     #[serde(default)]
     pub credential_unit: Option<CredentialUnit>,
     #[serde(default)]
-    credential_digest: Option<String>,
+    pub credential_digest: Option<String>,
     pub policy: RestartPolicy,
     pub protected: bool,
 }
@@ -49,7 +49,9 @@ pub struct UnitPlan {
     pub after: Leaf,
     pub invocation: String,
     #[serde(default)]
-    credential_unit: Option<CredentialUnit>,
+    pub credential_unit: Option<CredentialUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_policy: Option<RestartPolicy>,
 }
 
 pub fn unit_path(name: &str) -> String {
@@ -92,6 +94,24 @@ pub fn exec(values: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     )
+}
+
+pub fn fixed_environment(host: &Host, config: &mut String) {
+    for (key, path) in [
+        ("HOME", host.home.as_path()),
+        (
+            "XDG_CONFIG_HOME",
+            host.trust.parent().unwrap().parent().unwrap(),
+        ),
+        ("XDG_STATE_HOME", host.state.parent().unwrap()),
+        (
+            "XDG_DATA_HOME",
+            host.store.parent().unwrap().parent().unwrap(),
+        ),
+    ] {
+        let setting = escaped(&format!("{key}={}", path.display()));
+        writeln!(config, "Environment={setting}").unwrap();
+    }
 }
 
 pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, ManagedUnit>, E> {
@@ -209,12 +229,14 @@ pub type Planned = (
 pub fn plan(
     host: &Host,
     trust: &crate::environment_lock::Trust,
-    previous: Option<&BTreeMap<String, ManagedUnit>>,
+    manifest: Option<&crate::environment::Manifest>,
     desired: BTreeMap<String, ManagedUnit>,
     allow: &BTreeSet<String>,
+    promote: &BTreeSet<String>,
+    rollback: bool,
 ) -> Result<Planned, E> {
     let empty = BTreeMap::new();
-    let previous = previous.unwrap_or(&empty);
+    let previous = manifest.map_or(&empty, |m| &m.units);
     let names = previous
         .keys()
         .chain(desired.keys())
@@ -274,18 +296,27 @@ pub fn plan(
             }
         }
         let active = state.active()?;
-        let policy = next.or(prior).unwrap().policy;
+        let policy = if rollback || promote.contains(name) {
+            RestartPolicy::Restart
+        } else {
+            next.or(prior).unwrap().policy
+        };
         let changed = match (prior, next) {
-            (Some(a), Some(b)) => !same_definition(a, b),
+            (Some(a), Some(b)) => !same_definition(a, b) || (rollback && a.path != b.path),
             (None, None) => false,
             _ => true,
         };
+        let previously_protected = prior.is_some_and(|p| p.protected)
+            || manifest
+                .and_then(|m| m.declaration.units.get(name))
+                .is_some_and(|u| u.protected);
         let protected = name == "tmux-server.service"
             || trust.protected_units.binary_search(name).is_ok()
-            || prior.is_some_and(|p| p.protected)
+            || previously_protected
             || next.is_some_and(|p| p.protected);
-        let clears_protection =
-            prior.is_some_and(|p| p.protected) && next.is_some_and(|p| !p.protected);
+        let clears_protection = (promote.is_empty() || promote.contains(name))
+            && previously_protected
+            && next.is_some_and(|p| !p.protected);
         if (changed || clears_protection) && protected && !allow.contains(name) {
             return Err(Failure::invalid(format!("protected unit denied: {name}")));
         }
@@ -365,6 +396,7 @@ pub fn plan(
                 String::new()
             },
             credential_unit,
+            deferred_policy: (action == "deferred").then_some(policy),
         });
     }
     for name in names_for_credentials(previous, &links) {
@@ -416,6 +448,7 @@ pub fn plan(
             after,
             invocation: state.get("InvocationID").into(),
             credential_unit: None,
+            deferred_policy: None,
         });
     }
     Ok((plans, links, seen))
@@ -539,13 +572,11 @@ fn related(
                 "{name} explicitly references a transient worker"
             )));
         }
-        if seen.contains_key(&target) {
-            continue;
-        }
         let dependency = UnitState::fetch(&target)?;
         if let Some(support) = support.filter(|unit| unit.name == target) {
             check_credential_unit(host, &dependency, support)?;
-            seen.insert(target, unit_fields(&dependency, false));
+            seen.entry(target)
+                .or_insert_with(|| unit_fields(&dependency, false));
             continue;
         }
         let observer = format!(" {target} ");
@@ -564,7 +595,8 @@ fn related(
                 "{name} is coupled to protected unit {target}"
             )));
         }
-        seen.insert(target, unit_fields(&dependency, false));
+        seen.entry(target)
+            .or_insert_with(|| unit_fields(&dependency, false));
     }
     Ok(())
 }
