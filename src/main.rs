@@ -5,6 +5,8 @@ mod home;
 mod merge;
 mod naming;
 mod nix_closure;
+#[cfg(target_os = "linux")]
+mod observe_os;
 mod provenance;
 mod record;
 mod runtime_nix;
@@ -100,6 +102,19 @@ struct FetchClosureArgs {
 
 #[derive(Subcommand)]
 enum SystemCommands {
+    /// Report the effects of a built NixOS candidate as JSON without switching.
+    #[cfg(target_os = "linux")]
+    ObserveOs {
+        /// Absolute store path of the built NixOS toplevel.
+        #[arg(long)]
+        candidate: String,
+        /// ID of a registered Makefile post-process recipe to report.
+        #[arg(long)]
+        postprocess: Option<String>,
+        /// Run the candidate's privileged, allowlisted dry-activate action.
+        #[arg(long)]
+        dry_activate: bool,
+    },
     #[command(hide = true)]
     PrepareSecret {
         #[arg(long)]
@@ -486,6 +501,8 @@ const VALUE_OPTIONS: &[&str] = &[
     "--profiles",
     "--directory",
     "--store-path",
+    "--candidate",
+    "--postprocess",
 ];
 
 /// A bare `help` at the end of the arguments asks for the help of the command
@@ -627,6 +644,23 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
             }
         },
         Commands::System { command } => match command {
+            #[cfg(target_os = "linux")]
+            SystemCommands::ObserveOs {
+                candidate,
+                postprocess,
+                dry_activate,
+            } => {
+                if !matches!(cli.output, Output::Json) {
+                    return Err((
+                        version::usage_status(),
+                        "system observe-os only supports JSON output".to_owned(),
+                    ));
+                }
+                let (report, status) =
+                    observe_os::run(candidate, postprocess.as_deref(), *dry_activate)?;
+                print_json(&report)?;
+                Ok(status)
+            }
             SystemCommands::PrepareSecret { name, uid } => {
                 system::secrets::prepare(name, *uid).map_err(input_failure)?;
                 Ok(0)
