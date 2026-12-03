@@ -365,8 +365,13 @@ fn definition(path: &Path, store: &Path) -> io::Result<Value> {
     }
     let alias = target.as_ref().and_then(|target| {
         let name = name?;
-        let target = target.file_name()?.to_str()?;
-        (is_unit(name) && is_unit(target) && target != name).then_some(target)
+        let target_name = target.file_name()?.to_str()?;
+        if !is_unit(name) || !is_unit(target_name) || target_name == name {
+            return None;
+        }
+        let dir = path.parent()?.canonicalize().ok()?;
+        let target_dir = dir.join(target).parent()?.canonicalize().ok()?;
+        (target_dir == dir).then_some(target_name)
     });
     let digest = sha256_file(&resolved)?;
     Ok(json!({ "kind": "definition", "sha256": digest, "alias": alias }))
@@ -725,6 +730,20 @@ mod tests {
             "target.service"
         );
         assert!(definition(&drop_in, store).unwrap()["alias"].is_null());
+    }
+
+    #[test]
+    fn a_link_to_an_external_definition_does_not_create_an_alias_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path();
+        let external = store.join("package/real.service");
+        write(&external, "[Service]\n");
+        let units = store.join("systemd/user");
+        fs::create_dir_all(&units).unwrap();
+        symlink(&external, units.join("linked.service")).unwrap();
+        let (units, _) = read_units(&units, store).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units["linked.service"]["linked.service"]["alias"].is_null());
     }
 
     #[test]
