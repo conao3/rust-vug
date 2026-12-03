@@ -17,6 +17,7 @@ pub mod signed;
 mod store;
 
 pub use store::collect as collect_garbage;
+pub use store::verify_hash as verify_installed;
 
 const ORIGIN: &str = "https://cache.nixos.org";
 const STORE: &str = "/nix/store";

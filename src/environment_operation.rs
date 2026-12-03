@@ -386,7 +386,7 @@ pub fn status(host: &Host, operation: Option<&str>, profile: Option<&str>) -> Re
 
 fn from_dir(host: &Host, id: &str, recover: bool, wait: bool) -> Result<(Value, i32), E> {
     host::require_linger(&host.ctx.user)?;
-    let executable = fixed_worker()?;
+    let executable = fixed_worker(host)?;
     let dir = opdir(host, id)?;
     let previous_attempt = if recover {
         let status = read_status(host, &dir)?;
@@ -448,26 +448,39 @@ fn from_dir(host: &Host, id: &str, recover: bool, wait: bool) -> Result<(Value, 
     }
 }
 
-fn fixed_worker() -> Result<PathBuf, E> {
+fn fixed_worker(host: &Host) -> Result<PathBuf, E> {
     let path = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(Failure::io)?;
-    let store_object = path
+    let in_store = path
         .strip_prefix("/nix/store")
         .ok()
         .and_then(|p| p.components().next())
-        .map(|p| Path::new("/nix/store").join(p));
-    if !store_object.as_ref().is_some_and(|path| {
-        path.to_str()
-            .is_some_and(|p| crate::environment_lock::store_path(p).is_ok())
-    }) {
-        return Err(Failure::invalid(
-            "apply requires vug from an absolute Nix store path",
-        ));
-    }
+        .map(|p| Path::new("/nix/store").join(p))
+        .is_some_and(|object| {
+            object
+                .to_str()
+                .is_some_and(|p| crate::environment_lock::store_path(p).is_ok())
+        });
     let metadata = fs::metadata(&path).map_err(Failure::io)?;
     if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
         return Err(Failure::invalid("worker executable is not immutable"));
+    }
+    if !in_store {
+        // A standalone release: no other user may replace it or a directory above it.
+        let owned = |m: &fs::Metadata| m.uid() == 0 || m.uid() == host.uid;
+        if !owned(&metadata) {
+            return Err(Failure::invalid("worker executable has a foreign owner"));
+        }
+        for dir in path.ancestors().skip(1) {
+            let m = fs::metadata(dir).map_err(Failure::io)?;
+            if !owned(&m) || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0) {
+                return Err(Failure::invalid(format!(
+                    "worker executable directory {} is writable by others",
+                    dir.display()
+                )));
+            }
+        }
     }
     Ok(path)
 }
@@ -481,7 +494,7 @@ pub fn apply(host: &Host, path: &Path, wait: bool) -> Result<(Value, i32), E> {
     }
     plan.check_host(host)?;
     host::require_linger(&host.ctx.user)?;
-    fixed_worker()?;
+    fixed_worker(host)?;
     host.initialize()?;
     let id = save_plan(host, &plan)?;
     from_dir(host, &id, false, wait)
@@ -805,6 +818,25 @@ pub fn verify_roots(host: &Host, profile: &str, n: u64, manifest: &Manifest) -> 
         return Err(Failure::preconditions(
             "generation roots are absent or do not match the lock",
         ));
+    }
+    Ok(())
+}
+
+/// Confirms that the nix-daemon registered every generation root as an indirect GC root.
+pub fn verify_daemon_roots(host: &Host, profile: &str, n: u64, auto: &Path) -> Result<(), E> {
+    let roots = host.generation(profile, n)?.join("roots");
+    let registered: std::collections::BTreeSet<PathBuf> = fs::read_dir(auto)
+        .map_err(Failure::io)?
+        .filter_map(|entry| entry.ok().and_then(|e| fs::read_link(e.path()).ok()))
+        .collect();
+    for entry in fs::read_dir(&roots).map_err(Failure::io)? {
+        let pin = entry.map_err(Failure::io)?.path();
+        if !registered.contains(&pin) {
+            return Err(Failure::preconditions(format!(
+                "{} is not registered with the nix-daemon",
+                pin.display()
+            )));
+        }
     }
     Ok(())
 }

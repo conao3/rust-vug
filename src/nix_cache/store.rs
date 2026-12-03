@@ -243,13 +243,18 @@ pub fn collect(
 }
 
 pub(super) fn verify(path: &Path, entry: &NarInfo) -> Result<(), String> {
+    verify_hash(path, entry.nar_hash(), entry.nar_size())
+}
+
+/// Checks that an installed path still serializes to the signed NarHash and NarSize.
+pub fn verify_hash(path: &Path, nar_hash: &str, nar_size: u64) -> Result<(), String> {
     let mut output = NarHash {
         hasher: Sha256::new(),
-        remaining: entry.nar_size(),
+        remaining: nar_size,
     };
     nar::dump(path, &mut output)
         .map_err(|error| format!("{}: verify installed NAR: {error}", path.display()))?;
-    if output.remaining != 0 || nix_hash(&output.hasher.finalize().into()) != entry.nar_hash() {
+    if output.remaining != 0 || nix_hash(&output.hasher.finalize().into()) != nar_hash {
         return Err(format!(
             "{}: installed NAR does not match its signed NarHash and NarSize",
             path.display()

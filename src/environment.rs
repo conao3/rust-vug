@@ -59,6 +59,17 @@ impl Failure {
         error.detail = json!({ "store_path": path });
         error
     }
+    /// A lock target that cannot be resolved, by its `record lock` classification.
+    pub fn unresolved(classification: &'static str, target: &str) -> Self {
+        let (code, exit) = match classification {
+            "cache_missing" => ("CACHE_MISSING", crate::version::failure_status()),
+            "unavailable_unknown" => ("UNRESOLVED", crate::version::other_status()),
+            _ => ("UNRESOLVED", crate::version::failure_status()),
+        };
+        let mut error = Self::new(code, exit, format!("{classification}: {target}"));
+        error.detail = json!({ "classification": classification, "target": target });
+        error
+    }
     pub fn collision(path: &str, owner: &str) -> Self {
         let mut error = Self::new(
             "OWNERSHIP_CONFLICT",
@@ -818,34 +829,58 @@ fn make_plan(
 
 fn home_manager_owns(host: &Host, path: &str) -> Result<bool, E> {
     let profile = host.home.join(".local/state/nix/profiles/home-manager");
-    let mut probes = vec![profile.join("home-files").join(path)];
+    let mut bases = vec![profile.join("home-files")];
     if Path::new("/run/current-system").exists() {
         let service = format!("/etc/systemd/system/home-manager-{}.service", host.ctx.user);
-        match fs::read_to_string(service) {
-            Ok(text) => {
-                for file in
-                    text.split(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '='))
-                {
-                    if let Some(generation) = file
-                        .strip_suffix("/activate")
-                        .filter(|p| p.starts_with("/nix/store/"))
-                    {
-                        probes.push(Path::new(generation).join("home-files").join(path));
-                    }
+        let mut units = vec![PathBuf::from(&service)];
+        match fs::read_dir(format!("{service}.d")) {
+            Ok(entries) => {
+                for entry in entries {
+                    units.push(entry.map_err(Failure::io)?.path());
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => (),
             Err(error) => return Err(Failure::io(error)),
         }
+        for unit in units {
+            bases.extend(activation_generations(&unit)?);
+        }
     }
-    for path in probes {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(error) => return Err(Failure::io(error)),
+    placed(&bases, path)
+}
+
+/// Whether any base places `path` or one of its ancestor directories or links.
+fn placed(bases: &[PathBuf], path: &str) -> Result<bool, E> {
+    let relative = Path::new(path);
+    for base in bases {
+        for owned in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match fs::symlink_metadata(base.join(owned)) {
+                // A real directory above `path` only groups entries; a link or file owns the subtree.
+                Ok(m) if owned == relative || !m.is_dir() => return Ok(true),
+                Ok(_) => (),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(error) => return Err(Failure::io(error)),
+            }
         }
     }
     Ok(false)
+}
+
+fn activation_generations(unit: &Path) -> Result<Vec<PathBuf>, E> {
+    let text = match fs::read_to_string(unit) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(Failure::io(error)),
+    };
+    Ok(text
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '='))
+        .filter_map(|file| {
+            file.strip_suffix("/activate")
+                .filter(|p| p.starts_with("/nix/store/"))
+        })
+        .map(|generation| Path::new(generation).join("home-files"))
+        .collect())
 }
 
 pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
@@ -986,4 +1021,34 @@ fn save_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), E> {
     File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(Failure::io)
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::{activation_generations, placed};
+    use std::fs;
+
+    #[test]
+    fn home_manager_owns_ancestors_and_drop_in_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("home-files");
+        fs::create_dir_all(files.join(".config")).unwrap();
+        std::os::unix::fs::symlink("/nix/store/x-nvim", files.join(".config/nvim")).unwrap();
+        let bases = [files];
+        assert!(placed(&bases, ".config/nvim/init.lua").unwrap());
+        assert!(placed(&bases, ".config/nvim").unwrap());
+        assert!(!placed(&bases, ".config/git/config").unwrap());
+        let drop_in = dir.path().join("override.conf");
+        fs::write(
+            &drop_in,
+            "[Service]\nExecStart=\nExecStart=/nix/store/abc-home-manager-generation/activate\n",
+        )
+        .unwrap();
+        assert_eq!(
+            activation_generations(&drop_in).unwrap(),
+            [std::path::Path::new(
+                "/nix/store/abc-home-manager-generation/home-files"
+            )]
+        );
+    }
 }
