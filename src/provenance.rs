@@ -697,21 +697,8 @@ impl<D: Downloads> Inspection<'_, D> {
     ) -> Result<Option<[Status; 3]>, String> {
         let directory = naming::model::package_dir(package);
         let package_path = format!("{directory}/package.star");
-        let base = self.git.blobs(&self.identity.base_sha, &package_path)?;
         let tree = self.git.blobs(&self.identity.tree_oid, &directory)?;
         let candidate = self.git.sources(&self.identity.tree_oid, &directory)?;
-        let mut origins = Vec::new();
-        if base.contains_key(&package_path) {
-            let sources = self.git.sources(&self.identity.base_sha, &directory)?;
-            let (record, _): (Package, _) =
-                record(sources.path(), &directory, &package_path, "PACKAGE")?;
-            origins = package_archive_origins(&record.upstream)?;
-        } else if let Some(sources) = self.policy.new_package_sources.get(package) {
-            origins = parse_origins(sources)?;
-        }
-        if let Some(sources) = self.policy.approved_sources.get(package) {
-            origins.extend(parse_origins(sources)?);
-        }
         let candidate_package = tree
             .contains_key(&package_path)
             .then(|| record::<Package>(candidate.path(), &directory, &package_path, "PACKAGE"))
@@ -720,24 +707,11 @@ impl<D: Downloads> Inspection<'_, D> {
             || candidate_package
                 .as_ref()
                 .is_some_and(|(_, modules)| changed_modules(modules, &changes));
-        let candidate_origins = candidate_package
-            .map(|(record, _)| package_archive_origins(&record.upstream))
-            .transpose()?
-            .unwrap_or_default();
-        let mut affected = changes.package_touched;
-        let redirects = self
-            .policy
-            .redirect_sources
-            .get(package)
-            .map(|sources| parse_origins(sources))
-            .transpose()?
-            .unwrap_or_default();
-
+        let mut affected = changes.package_touched || package_changed;
         let mut referenced_patches = BTreeSet::new();
         let patch_prefix = format!("{directory}/patches/");
         let version_prefix = format!("{directory}/versions/");
-        let mut sources = Vec::new();
-        let mut status = [Status::Passed; 3];
+        let mut changed_sources = Vec::new();
         for path in tree
             .range(version_prefix.clone()..)
             .map(|(path, _)| path)
@@ -794,9 +768,41 @@ impl<D: Downloads> Inspection<'_, D> {
                     .into_iter()
                     .filter(|patch| directly_changed || changes.patches.contains(patch)),
             );
-            let Some(source) = version.source else {
-                continue;
-            };
+            if let Some(source) = version.source {
+                changed_sources.push((path, source));
+            }
+        }
+        if !affected {
+            return Ok(None);
+        }
+
+        let base = self.git.blobs(&self.identity.base_sha, &package_path)?;
+        let mut origins = Vec::new();
+        if base.contains_key(&package_path) {
+            let sources = self.git.sources(&self.identity.base_sha, &directory)?;
+            let (record, _): (Package, _) =
+                record(sources.path(), &directory, &package_path, "PACKAGE")?;
+            origins = package_archive_origins(&record.upstream)?;
+        } else if let Some(sources) = self.policy.new_package_sources.get(package) {
+            origins = parse_origins(sources)?;
+        }
+        if let Some(sources) = self.policy.approved_sources.get(package) {
+            origins.extend(parse_origins(sources)?);
+        }
+        let candidate_origins = candidate_package
+            .map(|(record, _)| package_archive_origins(&record.upstream))
+            .transpose()?
+            .unwrap_or_default();
+        let redirects = self
+            .policy
+            .redirect_sources
+            .get(package)
+            .map(|sources| parse_origins(sources))
+            .transpose()?
+            .unwrap_or_default();
+        let mut sources = Vec::new();
+        let mut status = [Status::Passed; 3];
+        for (path, source) in changed_sources {
             if source.url.starts_with("git+ssh://") {
                 note(
                     Err(Issue::failed("private_git_source")),
@@ -881,7 +887,7 @@ impl<D: Downloads> Inspection<'_, D> {
                 findings,
             );
         }
-        Ok(affected.then_some(status))
+        Ok(Some(status))
     }
 }
 
@@ -1302,6 +1308,14 @@ mod tests {
         fixture.write(
             "packages/de/demo/versions/1.star",
             b"load(\"//lib/release.star\", \"source\")\nRECORD = {\"schema_version\": 1, \"source\": source, \"patches\": []}\n",
+        );
+        fixture.write(
+            "packages/ot/other/package.star",
+            b"PACKAGE = {\"schema_version\": 1, \"upstream\": {\"sources\": [\"https://example.org/project\"]}}\n",
+        );
+        fixture.write(
+            "packages/ot/other/versions/1.star",
+            b"RECORD = {\"schema_version\": 1, \"patches\": []}\n",
         );
         fixture.commit();
         fixture.base = fixture.git(&["rev-parse", "HEAD"]);
