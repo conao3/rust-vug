@@ -282,10 +282,14 @@ fn read_units(dir: &Path, store: &Path) -> io::Result<(Units, Units)> {
         let entry = entry?;
         let name = file_name(&entry)?;
         if is_unit(&name) {
-            units
-                .entry(name.clone())
-                .or_default()
-                .insert(name, definition(&entry.path(), store)?);
+            let value = definition(&entry.path(), store)?;
+            if let Some(target) = value["alias"].as_str() {
+                units
+                    .entry(target.to_owned())
+                    .or_default()
+                    .insert(format!("aliases/{name}"), value.clone());
+            }
+            units.entry(name.clone()).or_default().insert(name, value);
             continue;
         }
         let Some((unit, kind @ ("d" | "wants" | "requires" | "upholds"))) = name.rsplit_once('.')
@@ -311,7 +315,14 @@ fn read_units(dir: &Path, store: &Path) -> io::Result<(Units, Units)> {
                 let value = if kind == "d" {
                     definition(&path, store)?
                 } else if item.file_type()?.is_symlink() {
-                    json!({ "target": fs::read_link(&path)? })
+                    let link = json!({ "target": fs::read_link(&path)? });
+                    if file != unit {
+                        items
+                            .entry(file.clone())
+                            .or_default()
+                            .insert(format!("dependents/{name}/{file}"), link.clone());
+                    }
+                    link
                 } else {
                     continue;
                 };
@@ -348,8 +359,9 @@ fn definition(path: &Path, store: &Path) -> io::Result<Value> {
         return Err(io::Error::other("unit definition is not a regular file"));
     }
     let alias = target.as_ref().and_then(|target| {
-        let target = target.file_name()?;
-        (Some(target) != path.file_name() && is_unit(target.to_str()?)).then_some(target)
+        let name = path.file_name()?.to_str()?;
+        let target = target.file_name()?.to_str()?;
+        (is_unit(name) && is_unit(target) && target != name).then_some(target)
     });
     let digest = sha256_file(&resolved)?;
     Ok(json!({ "kind": "definition", "sha256": digest, "alias": alias }))
@@ -676,6 +688,64 @@ mod tests {
         assert_eq!(package_diff["packages"]["added"], json!([NEW_PACKAGE]));
         assert_eq!(package_diff["packages"]["removed"], json!([BASE_PACKAGE]));
         assert_eq!(package_diff["runtime_observations"], json!([]));
+    }
+
+    #[test]
+    fn unit_aliases_are_names_and_drop_ins_are_not_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path();
+        let target = store.join("target.service");
+        write(&target, "[Service]\n");
+        let alias = store.join("alias.service");
+        symlink(&target, &alias).unwrap();
+        let drop_in = store.join("override.conf");
+        symlink(&target, &drop_in).unwrap();
+        assert_eq!(
+            definition(&alias, store).unwrap()["alias"],
+            "target.service"
+        );
+        assert!(definition(&drop_in, store).unwrap()["alias"].is_null());
+    }
+
+    #[test]
+    fn tmux_link_only_changes_flag_the_protected_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path();
+        let from: StorePath = FROM.parse().unwrap();
+        let to: StorePath = TO.parse().unwrap();
+        let user_units = |path: &StorePath| store.join(path.basename()).join("etc/systemd/user");
+        let tmux = "tmux-server.service";
+        for generation in [&from, &to] {
+            write(&user_units(generation).join(tmux), "[Service]\n");
+            fs::create_dir_all(user_units(generation).with_file_name("system")).unwrap();
+        }
+        let user = user_units(&to);
+        let check = |part: &str| {
+            let diff = static_diff(
+                &from,
+                &to,
+                store,
+                |path| Ok(BTreeSet::from([path.clone()])),
+                |_, _| None,
+            )
+            .unwrap();
+            let units = diff["units"].as_array().unwrap();
+            let changed = units.iter().find(|unit| unit["name"] == tmux).unwrap();
+            assert_eq!(changed["change"], "modified");
+            assert_eq!(changed["guard"], "blocked");
+            assert!(changed["after"].get(part).is_some());
+        };
+        let alias = user.join("tmux-alias.service");
+        symlink(tmux, &alias).unwrap();
+        check("aliases/tmux-alias.service");
+        fs::remove_file(alias).unwrap();
+        for kind in ["wants", "requires", "upholds"] {
+            let dir = user.join(format!("default.target.{kind}"));
+            fs::create_dir(&dir).unwrap();
+            symlink(format!("../{tmux}"), dir.join(tmux)).unwrap();
+            check(&format!("dependents/default.target.{kind}/{tmux}"));
+            fs::remove_file(dir.join(tmux)).unwrap();
+        }
     }
 
     #[test]
