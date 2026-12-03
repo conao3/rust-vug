@@ -6,8 +6,8 @@ application-only change under three methods:
 
 | method | variant in `variants.nix` | cache kept between A and B |
 |---|---|---|
-| Builder | `builder`: `packages.static` with `doCheck = true` | none (`rustPlatform.buildRustPackage`) |
-| crane | `crane`: `crane.buildDepsOnly` + `crane.buildPackage` on `pkgsStatic` | the `buildDepsOnly` store path |
+| Builder | `builder`: the former `packages.static` (`buildRustPackage`) with tests | none (`rustPlatform.buildRustPackage`) |
+| crane | `crane`: `crane.buildDepsOnly` + `crane.buildPackage` on `pkgsStatic` (as `packages.static`) | the `buildDepsOnly` store path |
 | sccache | `sccache`: `builder` with `RUSTC_WRAPPER = "sccache"` | `SCCACHE_DIR` mounted into the sandbox |
 
 Every variant uses the source, `flake.lock` `nixpkgs`, toolchain,
@@ -63,7 +63,11 @@ Raw times are in `results/times.tsv`; `results/summary.md` is the
   dependencies once more as their own derivation; that cost is paid only when
   `Cargo.lock` or the toolchain changes.
 
-**Choice: crane (`buildDepsOnly` + `buildPackage`).** The crane `vug`
-output is 26.4 MB against the Builder's 25.8 MB, so switching
-`packages.static` and `packages.release` needs its own change that compares
-the two binaries and passes `.github/scripts/check-release-archive.sh`.
+**Choice: crane (`buildDepsOnly` + `buildPackage`)**, now used by
+`packages.static` and therefore `packages.release`. The measured crane
+variant produced a 26.4 MB `vug` against the Builder's 25.8 MB: nixpkgs'
+`cargoSetupHook` exports `ZSTD_SYS_USE_PKG_CONFIG=1`, so the Builder links
+`pkgsStatic.zstd`, while crane compiled the zstd bundled in `zstd-sys`
+(with its legacy decoders). Both `packages.static` and the `crane` variant
+now set `ZSTD_SYS_USE_PKG_CONFIG = "1"`; the numbers above were measured
+before that and include the bundled zstd in the crane dependency build.

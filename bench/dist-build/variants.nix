@@ -1,6 +1,7 @@
-# The three distribution-build methods measured by run.sh. Every variant
-# builds the same source, nixpkgs, toolchain, Cargo.lock, release profile and
-# features as `packages.static`, and runs the test suite.
+# The three distribution-build methods measured by run.sh. `builder` is the
+# nixpkgs `buildRustPackage` definition `packages.static` used before it moved
+# to crane. Every variant builds the same source, nixpkgs, toolchain,
+# Cargo.lock, release profile and features, and runs the test suite.
 {
   flake,
   crane,
@@ -10,10 +11,20 @@ let
   system = "x86_64-linux";
   pkgs = flake.inputs.nixpkgs.legacyPackages.${system};
   static = flake.packages.${system}.static;
-  tested = static.overrideAttrs (old: {
-    doCheck = true;
-    nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.gitMinimal ];
-  });
+  tested = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+    pname = "vug";
+    inherit (static) version;
+    src = flake.outPath;
+    cargoLock.lockFile = "${flake.outPath}/Cargo.lock";
+    LEANFRAN_OFFLINE = "1";
+    VUG_BUNDLED_BWRAP = "1";
+    nativeBuildInputs = [ pkgs.pkgsStatic.buildPackages.pkg-config ];
+    buildInputs = [ pkgs.pkgsStatic.zstd ];
+    nativeCheckInputs = [ pkgs.gitMinimal ];
+    postInstall = ''
+      install -m 0555 ${pkgs.pkgsStatic.bubblewrap}/bin/bwrap $out/bin/vug-bwrap
+    '';
+  };
   craneLib = crane.mkLib pkgs.pkgsStatic;
   craneArgs = {
     pname = "vug";
@@ -21,6 +32,7 @@ let
     src = flake.outPath;
     strictDeps = true;
     LEANFRAN_OFFLINE = "1";
+    ZSTD_SYS_USE_PKG_CONFIG = "1";
     VUG_BUNDLED_BWRAP = "1";
     nativeBuildInputs = [ pkgs.pkgsStatic.buildPackages.pkg-config ];
     buildInputs = [ pkgs.pkgsStatic.zstd ];
