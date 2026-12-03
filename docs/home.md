@@ -76,5 +76,52 @@ Vug retains the encrypted inputs with the generation, checks decryption
 before switching, and starts a oneshot service to deliver the selected
 values via systemd `LoadCredential` from the private runtime directory.
 
-The client consumes signed locks; it does not generate them. Command-scoped
-FHS is not enabled.
+The client consumes signed locks; it does not generate them. Management CI
+writes the lock with `vug record lock [--file vug.star] [--lock vug.lock]
+--signing-key KEY --runtime vug=STORE_PATH:bin/vug [--trust trust.toml]
+[--host HOST --user USER]`. It evaluates the declaration, resolves each
+package output with `nix eval` against the pinned nixpkgs revision and
+configuration (import-from-derivation disabled, nothing built), and fetches
+the closure's narinfo from the substituters `trust.toml` permits for the
+profile. Every closure entry must verify against a trusted key and be
+reachable from the outputs and fixed runtimes. `KEY` is a Nix secret key
+file (`NAME:BASE64`) private to the user; its public half must be listed
+under `lock_keys`. The lock is serialized, signed over
+`vug.lock/v1\n<lock_digest>`, revalidated, and only then renamed over the
+existing lock. The same inputs give a byte-identical lock. Packages from
+registry overlays are not resolved yet.
+
+## Command-scoped FHS
+
+A command with `fhs_profile` runs, through `vug home run --command ID`, in a
+bubblewrap namespace with a new user and PID namespace, `/proc`, a minimal
+`/dev`, private `/tmp` and `/dev/shm`, and the profile's locked
+`runtime_x86_64` mappings read-only under `/usr` (`/lib64`, `/lib`, `/bin`
+and `/sbin` are links into `/usr`). The host root and `HOME` are not bound:
+the store paths (the whole `/nix/store` for `nix-daemon`, only the closure
+for `vug-owned`), a fixed set of `/etc` files (users, groups, name
+resolution, time zone, certificates, fonts), and the generation are
+read-only, and `HOME` is an empty private directory. The environment is
+cleared except for terminal and locale variables; `PATH` is the
+generation's `bin`, `/usr/bin` and `/bin`. Commands without `fhs_profile`
+run on the host as before.
+
+Each `bind` entry adds one host resource and its variable, after checking
+that it is a socket (user sockets must belong to the user and not be
+links):
+
+| Bind | Host resource |
+| --- | --- |
+| `project-ro`, `project-rw` | The declaration directory, read-only or writable; the working directory. |
+| `x11` | `/tmp/.X11-unix/X<n>` for a local `DISPLAY`, and a private `XAUTHORITY`. |
+| `wayland` | `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`. |
+| `dbus` | The session bus `unix:path=` socket (default `$XDG_RUNTIME_DIR/bus`). |
+| `gpu` | `/dev/dri/renderD*` and `/run/opengl-driver`. |
+| `tmux` | The socket named by `TMUX`. |
+| `ssh-agent` | `SSH_AUTH_SOCK`. |
+| `docker` | The `unix://` `DOCKER_HOST` or `/run/docker.sock`. |
+| `nix-daemon` | `/nix/var/nix/daemon-socket/socket`, with `NIX_REMOTE=daemon`. |
+| `host-tmp` | A private `vug-<uid>` directory under `TMPDIR` (or `/tmp`), as `VUG_HOST_TMP`. |
+
+A missing or foreign resource aborts with `PRECONDITIONS_CHANGED` before the
+command starts. 32-bit FHS (Steam) is out of scope; use `steam-run`.

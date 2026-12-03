@@ -5,6 +5,8 @@ mod environment_cli;
 #[cfg(target_os = "linux")]
 mod environment_credentials;
 #[cfg(target_os = "linux")]
+mod environment_fhs;
+#[cfg(target_os = "linux")]
 mod environment_files;
 #[cfg(target_os = "linux")]
 mod environment_host;
@@ -14,6 +16,8 @@ mod environment_lock;
 mod environment_login;
 #[cfg(target_os = "linux")]
 mod environment_operation;
+#[cfg(target_os = "linux")]
+mod environment_record;
 #[cfg(target_os = "linux")]
 mod environment_units;
 mod evaluate;
@@ -131,6 +135,9 @@ enum RecordCommands {
     DecideMerge(MergeArgs),
     #[command(about = "Verify source URLs, hashes and patch provenance for a candidate tree")]
     VerifyProvenance(ProvenanceArgs),
+    /// Evaluate vug.star and write the signed vug.lock (management CI).
+    #[cfg(target_os = "linux")]
+    Lock(environment_record::LockArgs),
 }
 
 #[derive(Args)]
@@ -194,6 +201,11 @@ const VALUE_OPTIONS: &[&str] = &[
     "--profile",
     "--generation",
     "--command",
+    "--signing-key",
+    "--runtime",
+    "--trust",
+    "--host",
+    "--user",
 ];
 
 /// A bare `help` at the end of the arguments asks for the help of the command
@@ -259,6 +271,10 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
             RecordCommands::CheckTree(args) => run_check_tree(&cli, args),
             RecordCommands::DecideMerge(args) => run_decide_merge(&cli, args),
             RecordCommands::VerifyProvenance(args) => run_verify_provenance(&cli, args),
+            #[cfg(target_os = "linux")]
+            RecordCommands::Lock(args) => {
+                print_environment(environment_record::lock_command(args), cli.output)
+            }
         },
         #[cfg(target_os = "linux")]
         Commands::Home { command } => {
