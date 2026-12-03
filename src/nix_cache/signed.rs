@@ -73,6 +73,39 @@ pub fn verify(key: &VerifyingKey, encoded: &str, message: &[u8]) -> Result<(), S
         .map_err(|_| "invalid Ed25519 signature".into())
 }
 
+/// A narinfo verified against one trusted key: the object, the key's name and
+/// the base64 signature that verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signed {
+    pub object: Object,
+    pub key_name: String,
+    pub signature: String,
+}
+
+/// Parse `text` as the narinfo of `path` and verify it against `keys` in order.
+pub fn describe(
+    text: &str,
+    path: &StorePath,
+    keys: &[(String, VerifyingKey)],
+) -> Result<Signed, String> {
+    keys.iter()
+        .find_map(|(name, key)| {
+            NarInfo::parse_signed(text, path, name, key)
+                .ok()
+                .map(|(info, signature)| Signed {
+                    object: Object {
+                        path: info.store_path,
+                        references: info.references,
+                        nar_hash: info.nar_hash,
+                        nar_size: info.nar_size,
+                    },
+                    key_name: name.clone(),
+                    signature,
+                })
+        })
+        .ok_or_else(|| format!("invalid narinfo or untrusted signature: {path}"))
+}
+
 #[derive(Clone, Debug)]
 pub struct Origin {
     base: Url,
@@ -91,6 +124,10 @@ impl Origin {
             keys,
             authorization,
         }
+    }
+
+    pub fn keys(&self) -> &[(String, VerifyingKey)] {
+        &self.keys
     }
 
     fn url(&self, object: &str) -> String {
@@ -133,13 +170,15 @@ impl Cache {
         Ok(Some(response.into_body().into_reader()))
     }
 
-    fn lookup(
+    /// Fetch the narinfo text of `path` from `origin`, or `None` when the
+    /// origin does not have it.
+    pub fn narinfo(
         &self,
         origin: &Origin,
-        object: &Object,
+        path: &StorePath,
         limits: Limits,
-    ) -> Result<Option<NarInfo>, Error> {
-        let Some(result) = self.get(origin, &object.path.narinfo_path())? else {
+    ) -> Result<Option<String>, Error> {
+        let Some(result) = self.get(origin, &path.narinfo_path())? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -150,12 +189,24 @@ impl Cache {
         if bytes.len() > limits.narinfo_bytes {
             return Err(Error::Invalid("narinfo exceeds size limit".into()));
         }
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| Error::Invalid("narinfo is not UTF-8".into()))?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| Error::Invalid("narinfo is not UTF-8".into()))
+    }
+
+    fn lookup(
+        &self,
+        origin: &Origin,
+        object: &Object,
+        limits: Limits,
+    ) -> Result<Option<NarInfo>, Error> {
+        let Some(text) = self.narinfo(origin, &object.path, limits)? else {
+            return Ok(None);
+        };
         let info = origin
             .keys
             .iter()
-            .find_map(|(name, key)| NarInfo::parse_keyed(text, &object.path, name, key).ok())
+            .find_map(|(name, key)| NarInfo::parse_keyed(&text, &object.path, name, key).ok())
             .ok_or_else(|| Error::Invalid("invalid narinfo or untrusted signature".into()))?;
         if !object.matches(&info) {
             return Err(Error::Invalid(

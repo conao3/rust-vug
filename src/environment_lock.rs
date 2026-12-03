@@ -242,28 +242,23 @@ impl Trust {
                         .map(|origin| (url.as_str(), origin))
                 }),
         ) {
-            let keys = origin
-                .keys
-                .iter()
-                .map(|(name, data)| Ok((name.clone(), signed::key(data)?)))
-                .collect::<Result<Vec<_>, String>>()?;
-            let authorization = origin
-                .authorization_file
-                .as_ref()
-                .map(|path| {
-                    let value = read_owned(path, uid, 0o077, 16 * 1024)
-                        .map_err(|_| "cannot read cache authorization file".to_owned())?;
-                    let value = value.trim_end_matches('\n');
-                    if value.is_empty() || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-                    {
-                        return Err("invalid cache authorization header file".to_owned());
-                    }
-                    Ok(value.to_owned())
-                })
-                .transpose()?;
-            result.push(Origin::new(cache_url(url)?, keys, authorization));
+            result.push(build_origin(url, origin, uid)?);
         }
         Ok(result)
+    }
+
+    /// Every substituter permitted for the profile and backend, in URL order.
+    pub fn candidates(
+        &self,
+        profile: &str,
+        backend: Backend,
+        uid: u32,
+    ) -> Result<Vec<(String, Origin)>, String> {
+        self.substituters
+            .iter()
+            .filter(|(url, _)| self.allowed(url, profile, backend).is_ok())
+            .map(|(url, origin)| Ok((url.clone(), build_origin(url, origin, uid)?)))
+            .collect()
     }
 
     pub fn daemon_urls(&self, profile: &str) -> Vec<&str> {
@@ -273,6 +268,28 @@ impl Trust {
             .map(String::as_str)
             .collect()
     }
+}
+
+fn build_origin(url: &str, origin: &Substituter, uid: u32) -> Result<Origin, String> {
+    let keys = origin
+        .keys
+        .iter()
+        .map(|(name, data)| Ok((name.clone(), signed::key(data)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let authorization = origin
+        .authorization_file
+        .as_ref()
+        .map(|path| {
+            let value = read_owned(path, uid, 0o077, 16 * 1024)
+                .map_err(|_| "cannot read cache authorization file".to_owned())?;
+            let value = value.trim_end_matches('\n');
+            if value.is_empty() || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+                return Err("invalid cache authorization header file".to_owned());
+            }
+            Ok(value.to_owned())
+        })
+        .transpose()?;
+    Ok(Origin::new(cache_url(url)?, keys, authorization))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

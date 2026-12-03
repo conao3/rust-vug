@@ -13,6 +13,7 @@ use vug::nix_cache::StorePath;
 use vug::starlark::{read_beneath, sha256};
 
 use crate::environment::{self as env, Checked, E, Failure, Host};
+use crate::environment_fhs as fhs;
 use crate::environment_files::private_dir;
 use crate::environment_host as host;
 use crate::environment_operation as operation;
@@ -177,15 +178,17 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
     let backend = manifest.declaration.profile.store_backend;
     let mut extra = vec![];
     let mut held_local = None;
+    let mut fhs = None;
     let program = if let Some(name) = name {
         let command = manifest
             .declaration
             .commands
             .get(name)
             .ok_or_else(|| Failure::invalid("unknown declared command"))?;
-        if command.fhs_profile.is_some() {
-            return Err(Failure::invalid("FHS execution is not enabled"));
-        }
+        fhs = command
+            .fhs_profile
+            .clone()
+            .map(|profile| (profile, command.bind.clone()));
         extra.extend(command.args.iter().map(OsString::from));
         if let (Some(package), Some(output), Some(executable)) =
             (&command.package, &command.output, &command.executable)
@@ -234,14 +237,64 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
         )
         .collect::<Vec<_>>();
     let joined = std::env::join_paths(paths).map_err(Failure::io)?;
-    let mut command = if backend == Backend::NixDaemon {
+    let mut command = if let Some((profile, binds)) = &fhs {
+        let store = if backend == Backend::NixDaemon {
+            vec![(PathBuf::from("/nix/store"), PathBuf::from("/nix/store"))]
+        } else {
+            manifest
+                .lock
+                .closure
+                .keys()
+                .map(|path| {
+                    let logical = PathBuf::from(path);
+                    (operation::actual_store(host, backend, &logical), logical)
+                })
+                .collect()
+        };
+        let mappings = manifest.lock.fhs_profiles[profile]
+            .runtime_x86_64
+            .iter()
+            .map(|m| {
+                (
+                    operation::actual_store(host, backend, Path::new(&m.store_path)).join(&m.from),
+                    m.to.clone(),
+                )
+            })
+            .collect();
+        let project = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+            .map_err(Failure::io)?;
+        let inner = std::env::join_paths([
+            generation.join("bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .map_err(Failure::io)?;
+        let sandbox = fhs::Sandbox {
+            store,
+            mappings,
+            extra: std::iter::once(generation.clone())
+                .chain(held_local.as_ref().map(|p| p.to_path_buf()))
+                .collect(),
+            binds,
+            project,
+            home: host.home.clone(),
+            uid: host.uid,
+            path: inner,
+        };
+        let mut command = fhs::command(&host::bwrap()?, &sandbox, &|k| std::env::var_os(k))?;
+        command.arg("--").arg(&program);
+        command
+    } else if backend == Backend::NixDaemon {
         Command::new(&program)
     } else {
-        mount_command(host, &manifest)?
-    };
-    if backend == Backend::VugOwned {
+        let mut command = mount_command(host, &manifest)?;
         command.arg("--").arg(&program);
-    }
+        command
+    };
     let status = command
         .args(extra)
         .args(rest)

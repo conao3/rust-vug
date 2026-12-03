@@ -254,7 +254,7 @@ pub struct Checked {
     pub data: BTreeMap<String, Vec<u8>>,
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, E> {
+pub fn absolute(path: &Path) -> Result<PathBuf, E> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(Failure::invalid("invalid input path"));
     };

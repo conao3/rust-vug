@@ -176,6 +176,15 @@ impl NarInfo {
         key_name: &str,
         key: &VerifyingKey,
     ) -> Result<Self, String> {
+        Self::parse_signed(text, requested, key_name, key).map(|(info, _)| info)
+    }
+
+    fn parse_signed(
+        text: &str,
+        requested: &StorePath,
+        key_name: &str,
+        key: &VerifyingKey,
+    ) -> Result<(Self, String), String> {
         let mut fields = BTreeMap::new();
         let mut signatures = Vec::new();
         for line in text.lines() {
@@ -221,22 +230,22 @@ impl NarInfo {
             file_size: fields.get("FileSize").map(|v| parse_size(v)).transpose()?,
         };
         let fingerprint = info.fingerprint();
-        if !signatures.into_iter().any(|value| {
-            let Some(encoded) = value
-                .split_once(':')
-                .and_then(|(name, encoded)| (name == key_name).then_some(encoded))
-            else {
-                return false;
-            };
-            BASE64_STANDARD
-                .decode(encoded)
-                .ok()
-                .and_then(|bytes| Signature::from_slice(&bytes).ok())
-                .is_some_and(|sig| key.verify_strict(fingerprint.as_bytes(), &sig).is_ok())
-        }) {
-            return Err(format!("narinfo lacks a valid {key_name} signature"));
-        }
-        Ok(info)
+        let signature = signatures
+            .into_iter()
+            .filter_map(|value| {
+                value
+                    .split_once(':')
+                    .and_then(|(name, encoded)| (name == key_name).then_some(encoded))
+            })
+            .find(|encoded| {
+                BASE64_STANDARD
+                    .decode(encoded)
+                    .ok()
+                    .and_then(|bytes| Signature::from_slice(&bytes).ok())
+                    .is_some_and(|sig| key.verify_strict(fingerprint.as_bytes(), &sig).is_ok())
+            })
+            .ok_or_else(|| format!("narinfo lacks a valid {key_name} signature"))?;
+        Ok((info, signature.to_owned()))
     }
 
     fn fingerprint(&self) -> String {

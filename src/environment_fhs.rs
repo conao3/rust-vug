@@ -1,0 +1,590 @@
+//! Command-scoped FHS: a bubblewrap namespace with the lock-fixed `/usr`
+//! mappings and only the host resources a command's `bind` names.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::environment::{E, Failure};
+
+const ETC: &[&str] = &[
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/machine-id",
+    "/etc/ssl/certs",
+    "/etc/pki",
+    "/etc/fonts",
+];
+
+const PASSED: &[&str] = &[
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "USER",
+    "LOGNAME",
+];
+
+pub struct Sandbox<'a> {
+    /// Host source and in-namespace path of each read-only store bind.
+    pub store: Vec<(PathBuf, PathBuf)>,
+    /// Host source and `usr/...` destination of each locked FHS mapping.
+    pub mappings: Vec<(PathBuf, String)>,
+    /// Additional read-only binds at their own paths (generation, local executable).
+    pub extra: Vec<PathBuf>,
+    pub binds: &'a [String],
+    pub project: PathBuf,
+    pub home: PathBuf,
+    pub uid: u32,
+    pub path: OsString,
+}
+
+/// The bubblewrap invocation up to (not including) `--` and the program.
+pub fn command(
+    bwrap: &Path,
+    sandbox: &Sandbox,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Command, E> {
+    let mut args: Vec<OsString> = Vec::new();
+    let mut push = |values: &[&dyn AsRef<std::ffi::OsStr>]| {
+        args.extend(values.iter().map(|v| v.as_ref().to_owned()));
+    };
+    push(&[
+        &"--unshare-user",
+        &"--unshare-pid",
+        &"--die-with-parent",
+        &"--clearenv",
+        &"--proc",
+        &"/proc",
+        &"--dev",
+        &"/dev",
+        &"--tmpfs",
+        &"/dev/shm",
+        &"--tmpfs",
+        &"/tmp",
+    ]);
+    for (source, target) in &sandbox.store {
+        push(&[&"--ro-bind", source, target]);
+    }
+    for (source, to) in &sandbox.mappings {
+        if fs::symlink_metadata(source).is_err() {
+            return Err(Failure::preconditions(format!(
+                "FHS mapping source for {to} is missing"
+            )));
+        }
+        push(&[&"--ro-bind", source, &Path::new("/").join(to)]);
+    }
+    for (link, target) in [
+        ("/lib64", "usr/lib64"),
+        ("/lib", "usr/lib"),
+        ("/bin", "usr/bin"),
+        ("/sbin", "usr/sbin"),
+    ] {
+        push(&[&"--symlink", &target, &link]);
+    }
+    for path in ETC {
+        push(&[&"--ro-bind-try", path, path]);
+    }
+    push(&[&"--dir", &sandbox.home]);
+    for path in &sandbox.extra {
+        push(&[&"--ro-bind", path, path]);
+    }
+    let mut vars: Vec<(String, OsString)> = PASSED
+        .iter()
+        .filter_map(|k| env(k).map(|v| ((*k).to_owned(), v)))
+        .collect();
+    vars.push(("HOME".into(), sandbox.home.clone().into_os_string()));
+    vars.push(("PATH".into(), sandbox.path.clone()));
+    let mut chdir = sandbox.home.clone();
+    for bind in sandbox.binds {
+        match bind.as_str() {
+            "project-ro" | "project-rw" => {
+                let kind = if bind == "project-rw" {
+                    "--bind"
+                } else {
+                    "--ro-bind"
+                };
+                push(&[&kind, &sandbox.project, &sandbox.project]);
+                chdir = sandbox.project.clone();
+            }
+            "x11" => {
+                let display = env("DISPLAY")
+                    .and_then(|d| d.into_string().ok())
+                    .ok_or_else(|| Failure::preconditions("x11 binding requires DISPLAY"))?;
+                let number = display
+                    .strip_prefix(':')
+                    .map(|d| d.split('.').next().unwrap_or_default())
+                    .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| {
+                        Failure::preconditions("x11 binding requires a local DISPLAY")
+                    })?;
+                let socket = PathBuf::from(format!("/tmp/.X11-unix/X{number}"));
+                check_socket(&socket, None, "X11")?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                vars.push(("DISPLAY".into(), display.clone().into()));
+                if let Some(auth) = env("XAUTHORITY").map(PathBuf::from) {
+                    owned(&auth, sandbox.uid, false, "XAUTHORITY")?;
+                    push(&[&"--ro-bind", &auth, &auth]);
+                    vars.push(("XAUTHORITY".into(), auth.into_os_string()));
+                }
+            }
+            "wayland" => {
+                let runtime = runtime_dir(env)?;
+                let name = env("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+                let socket = runtime.join(name);
+                check_socket(&socket, Some(sandbox.uid), "Wayland")?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                vars.push(("WAYLAND_DISPLAY".into(), socket.into_os_string()));
+                vars.push(("XDG_RUNTIME_DIR".into(), runtime.into_os_string()));
+            }
+            "dbus" => {
+                let socket = match env("DBUS_SESSION_BUS_ADDRESS")
+                    .and_then(|a| a.into_string().ok())
+                {
+                    Some(address) => address
+                        .split(';')
+                        .next()
+                        .and_then(|a| a.strip_prefix("unix:"))
+                        .and_then(|a| a.split(',').find_map(|kv| kv.strip_prefix("path=")))
+                        .map(PathBuf::from)
+                        .ok_or_else(|| {
+                            Failure::preconditions("dbus binding requires a unix:path= bus address")
+                        })?,
+                    None => runtime_dir(env)?.join("bus"),
+                };
+                check_socket(&socket, Some(sandbox.uid), "D-Bus")?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                let mut address = OsString::from("unix:path=");
+                address.push(&socket);
+                vars.push(("DBUS_SESSION_BUS_ADDRESS".into(), address));
+            }
+            "gpu" => {
+                let mut nodes = fs::read_dir("/dev/dri")
+                    .map_err(|_| Failure::preconditions("gpu binding requires /dev/dri"))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("renderD"))
+                    })
+                    .collect::<Vec<_>>();
+                nodes.sort();
+                if nodes.is_empty() {
+                    return Err(Failure::preconditions("gpu binding found no render node"));
+                }
+                for node in &nodes {
+                    push(&[&"--dev-bind", node, node]);
+                }
+                push(&[
+                    &"--ro-bind-try",
+                    &"/run/opengl-driver",
+                    &"/run/opengl-driver",
+                ]);
+            }
+            "tmux" => {
+                let value = env("TMUX")
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| Failure::preconditions("tmux binding requires TMUX"))?;
+                let socket = PathBuf::from(value.split(',').next().unwrap_or_default());
+                check_socket(&socket, Some(sandbox.uid), "tmux")?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                vars.push(("TMUX".into(), value.into()));
+            }
+            "ssh-agent" => {
+                let socket = env("SSH_AUTH_SOCK").map(PathBuf::from).ok_or_else(|| {
+                    Failure::preconditions("ssh-agent binding requires SSH_AUTH_SOCK")
+                })?;
+                check_socket(&socket, Some(sandbox.uid), "SSH agent")?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                vars.push(("SSH_AUTH_SOCK".into(), socket.into_os_string()));
+            }
+            "docker" => {
+                let socket = match env("DOCKER_HOST").and_then(|v| v.into_string().ok()) {
+                    Some(host) => {
+                        host.strip_prefix("unix://")
+                            .map(PathBuf::from)
+                            .ok_or_else(|| {
+                                Failure::preconditions(
+                                    "docker binding requires a unix:// DOCKER_HOST",
+                                )
+                            })?
+                    }
+                    None => PathBuf::from("/run/docker.sock"),
+                };
+                let socket = check_socket(&socket, None, "Docker")?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                let mut host = OsString::from("unix://");
+                host.push(&socket);
+                vars.push(("DOCKER_HOST".into(), host));
+            }
+            "nix-daemon" => {
+                let socket = check_socket(
+                    Path::new("/nix/var/nix/daemon-socket/socket"),
+                    None,
+                    "Nix daemon",
+                )?;
+                push(&[&"--ro-bind", &socket, &socket]);
+                vars.push(("NIX_REMOTE".into(), "daemon".into()));
+            }
+            "host-tmp" => {
+                let dir = env("TMPDIR")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join(format!("vug-{}", sandbox.uid));
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(Failure::io(e)),
+                }
+                owned(&dir, sandbox.uid, true, "host-tmp directory")?;
+                push(&[&"--bind", &dir, &dir]);
+                vars.push(("VUG_HOST_TMP".into(), dir.into_os_string()));
+            }
+            other => {
+                return Err(Failure::invalid(format!("unknown FHS binding {other}")));
+            }
+        }
+    }
+    for (name, value) in &vars {
+        push(&[&"--setenv", name, value]);
+    }
+    push(&[&"--chdir", &chdir]);
+    let mut command = Command::new(bwrap);
+    command.args(args);
+    Ok(command)
+}
+
+fn runtime_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, E> {
+    env("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| Failure::preconditions("binding requires XDG_RUNTIME_DIR"))
+}
+
+/// A user-scoped socket must be the user's own and not a symlink; a system
+/// socket (`uid` none) is resolved and only has to be a socket.
+fn check_socket(path: &Path, uid: Option<u32>, what: &str) -> Result<PathBuf, E> {
+    let unavailable = || Failure::preconditions(format!("{what} socket is unavailable"));
+    if !path.is_absolute() {
+        return Err(unavailable());
+    }
+    let path = match uid {
+        Some(_) => path.to_owned(),
+        None => path.canonicalize().map_err(|_| unavailable())?,
+    };
+    let meta = fs::symlink_metadata(&path).map_err(|_| unavailable())?;
+    if !meta.file_type().is_socket() || uid.is_some_and(|u| meta.uid() != u) {
+        return Err(Failure::preconditions(format!(
+            "{what} socket has the wrong type or owner"
+        )));
+    }
+    Ok(path)
+}
+
+fn owned(path: &Path, uid: u32, dir: bool, what: &str) -> Result<(), E> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| Failure::preconditions(format!("{what} is unavailable")))?;
+    let kind = if dir { meta.is_dir() } else { meta.is_file() };
+    if !path.is_absolute() || !kind || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(Failure::preconditions(format!(
+            "{what} must be private to the user"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn read<const N: usize>(bytes: &[u8], at: usize) -> u64 {
+        let mut buf = [0; 8];
+        buf[..N].copy_from_slice(&bytes[at..at + N]);
+        u64::from_le_bytes(buf)
+    }
+
+    fn cstr(bytes: &[u8], at: usize) -> String {
+        let end = bytes[at..].iter().position(|b| *b == 0).unwrap();
+        String::from_utf8(bytes[at..at + end].to_vec()).unwrap()
+    }
+
+    fn overwrite(bytes: &mut [u8], at: usize, value: &str) {
+        let old = cstr(bytes, at).len();
+        assert!(value.len() <= old);
+        bytes[at..at + old].fill(0);
+        bytes[at..at + value.len()].copy_from_slice(value.as_bytes());
+    }
+
+    /// Rewrite a Nix-built ELF to the FHS loader and `/usr/lib`, returning
+    /// the original loader path and the directories it searched.
+    fn to_fhs(bytes: &mut [u8]) -> (Option<String>, Vec<String>, Vec<String>) {
+        let phoff = read::<8>(bytes, 0x20) as usize;
+        let phentsize = read::<2>(bytes, 0x36) as usize;
+        let phnum = read::<2>(bytes, 0x38) as usize;
+        let headers: Vec<(u64, u64, u64, u64)> = (0..phnum)
+            .map(|i| {
+                let h = phoff + i * phentsize;
+                (
+                    read::<4>(bytes, h),
+                    read::<8>(bytes, h + 8),
+                    read::<8>(bytes, h + 16),
+                    read::<8>(bytes, h + 32),
+                )
+            })
+            .collect();
+        let offset = |vaddr: u64| {
+            headers
+                .iter()
+                .find(|(t, _, v, size)| *t == 1 && (*v..v + size).contains(&vaddr))
+                .map(|(_, off, v, _)| (vaddr - v + off) as usize)
+                .unwrap()
+        };
+        let interp = headers.iter().find(|h| h.0 == 3).map(|h| {
+            let at = h.1 as usize;
+            let interp = cstr(bytes, at);
+            overwrite(bytes, at, "/lib64/ld-linux-x86-64.so.2");
+            interp
+        });
+        let dynamic = headers.iter().find(|h| h.0 == 2).unwrap();
+        let entries: Vec<(u64, u64)> = (0..dynamic.3 as usize / 16)
+            .map(|i| {
+                let at = dynamic.1 as usize + i * 16;
+                (read::<8>(bytes, at), read::<8>(bytes, at + 8))
+            })
+            .take_while(|(tag, _)| *tag != 0)
+            .collect();
+        let strtab = offset(entries.iter().find(|e| e.0 == 5).unwrap().1);
+        let needed = entries
+            .iter()
+            .filter(|e| e.0 == 1)
+            .map(|e| cstr(bytes, strtab + e.1 as usize))
+            .collect();
+        let mut dirs = Vec::new();
+        for (_, value) in entries.iter().filter(|e| e.0 == 15 || e.0 == 29) {
+            let at = strtab + *value as usize;
+            dirs.extend(cstr(bytes, at).split(':').map(str::to_owned));
+            overwrite(bytes, at, "/usr/lib");
+        }
+        (interp, dirs, needed)
+    }
+
+    fn sandbox<'a>(
+        store: &Path,
+        mappings: &[(String, String)],
+        binds: &'a [String],
+    ) -> Sandbox<'a> {
+        Sandbox {
+            store: vec![],
+            mappings: mappings
+                .iter()
+                .map(|(from, to)| (store.join(from), to.clone()))
+                .collect(),
+            extra: vec![],
+            binds,
+            project: store.to_owned(),
+            home: PathBuf::from("/home/vug-test"),
+            uid: unsafe { libc::getuid() },
+            path: "/usr/bin".into(),
+        }
+    }
+
+    fn bwrap_usable() -> bool {
+        Command::new(crate::environment_host::bwrap().unwrap())
+            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// A store directory holding a Nix-built `true` and its libraries
+    /// rewritten to load only from the FHS loader and `/usr/lib`, and the
+    /// mappings that place them there.
+    fn fhs_true() -> Option<(tempfile::TempDir, Vec<(String, String)>)> {
+        let path = std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|d| d.join("true"))
+            .find_map(|p| {
+                p.canonicalize()
+                    .ok()
+                    .filter(|p| p.starts_with("/nix/store"))
+            })?;
+        let mut bytes = fs::read(path).ok()?;
+        let (interp, mut dirs, mut pending) = to_fhs(&mut bytes);
+        let store = tempfile::tempdir().unwrap();
+        fs::create_dir(store.path().join("lib")).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = store.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        };
+        write("true", &bytes);
+        write("ld.so", &fs::read(interp?).ok()?);
+        let mut mappings = vec![
+            (
+                "ld.so".to_owned(),
+                "usr/lib64/ld-linux-x86-64.so.2".to_owned(),
+            ),
+            ("true".to_owned(), "usr/bin/true".to_owned()),
+        ];
+        let mut done = BTreeSet::from(["ld-linux-x86-64.so.2".to_owned()]);
+        while let Some(name) = pending.pop() {
+            if !done.insert(name.clone()) {
+                continue;
+            }
+            let source = dirs
+                .iter()
+                .map(|d| Path::new(d).join(&name))
+                .find(|p| p.is_file())?;
+            let mut bytes = fs::read(source).ok()?;
+            let (_, more_dirs, needed) = to_fhs(&mut bytes);
+            dirs.extend(more_dirs);
+            pending.extend(needed);
+            write(&format!("lib/{name}"), &bytes);
+            mappings.push((format!("lib/{name}"), format!("usr/lib/{name}")));
+        }
+        Some((store, mappings))
+    }
+
+    fn run_true(store: &Path, mappings: &[(String, String)]) -> std::process::ExitStatus {
+        let sandbox = sandbox(store, mappings, &[]);
+        let mut command = command(
+            &crate::environment_host::bwrap().unwrap(),
+            &sandbox,
+            &|_| None,
+        )
+        .unwrap();
+        command.args(["--", "/usr/bin/true"]).status().unwrap()
+    }
+
+    #[test]
+    fn x86_64_elf_runs_from_the_mapped_loader_and_libraries() {
+        if !bwrap_usable() {
+            eprintln!("skipping: bubblewrap cannot create a user namespace here");
+            return;
+        }
+        let Some((store, mappings)) = fhs_true() else {
+            eprintln!("skipping: no Nix-built true on PATH");
+            return;
+        };
+        assert!(run_true(store.path(), &mappings).success());
+        let without_libc: Vec<_> = mappings
+            .iter()
+            .filter(|(_, to)| to != "usr/lib/libc.so.6")
+            .cloned()
+            .collect();
+        assert!(!run_true(store.path(), &without_libc).success());
+        let without_loader: Vec<_> = mappings
+            .iter()
+            .filter(|(_, to)| !to.starts_with("usr/lib64"))
+            .cloned()
+            .collect();
+        assert!(!run_true(store.path(), &without_loader).success());
+    }
+
+    #[test]
+    fn conflicting_destinations_and_missing_loader_are_rejected() {
+        let declaration = |mappings: serde_json::Value| {
+            crate::declaration::Declaration::parse(serde_json::json!({
+                "schema_version": 1,
+                "profile": {"id": "p", "kind": "home", "host": "h", "user": "u",
+                            "system": "x86_64-linux", "store_backend": "vug-owned"},
+                "nixpkgs": {"rev": "0123456789abcdef0123456789abcdef01234567",
+                            "allow_unfree": false, "permitted_insecure": []},
+                "packages": {"glibc": {"attr": ["glibc"], "outputs": ["out"]}},
+                "fhs_profiles": {"base": {"runtime_x86_64": mappings}},
+            }))
+        };
+        let map = |from: &str, to: &str| serde_json::json!({"package": "glibc", "output": "out", "from": from, "to": to});
+        let loader = map("lib/ld-linux-x86-64.so.2", "usr/lib64/ld-linux-x86-64.so.2");
+        assert!(declaration(serde_json::json!([loader, map("lib", "usr/lib")])).is_ok());
+        for conflict in [
+            "usr/lib64/ld-linux-x86-64.so.2",
+            "usr/lib64",
+            "usr/lib64/ld-linux-x86-64.so.2/x",
+        ] {
+            let error = declaration(serde_json::json!([loader, map("lib", conflict)])).unwrap_err();
+            assert!(error.contains("conflicting FHS mapping"), "{error}");
+        }
+        let error = declaration(serde_json::json!([map("lib", "usr/lib")])).unwrap_err();
+        assert!(error.contains("no x86_64 loader"), "{error}");
+    }
+
+    #[test]
+    fn binds_only_named_host_resources_without_the_host_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let binds = vec!["ssh-agent".to_owned(), "project-rw".to_owned()];
+        let sandbox = sandbox(dir.path(), &[], &binds);
+        let env = |k: &str| match k {
+            "SSH_AUTH_SOCK" => Some(agent.clone().into_os_string()),
+            "DISPLAY" => Some(":0".into()),
+            _ => None,
+        };
+        let command = command(Path::new("bwrap"), &sandbox, &env).unwrap();
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        let joined = args.join(" ");
+        assert!(!joined.contains("--bind / /") && !joined.contains("--ro-bind / /"));
+        assert!(joined.contains(&format!("--ro-bind {0} {0}", agent.display())));
+        assert!(joined.contains(&format!("--bind {0} {0}", dir.path().display())));
+        assert!(joined.contains(&format!("--setenv SSH_AUTH_SOCK {}", agent.display())));
+        assert!(joined.contains("--clearenv") && !joined.contains("DISPLAY"));
+        for flag in [
+            "--proc /proc",
+            "--dev /dev",
+            "--tmpfs /dev/shm",
+            "--tmpfs /tmp",
+            "--symlink usr/lib64 /lib64",
+        ] {
+            assert!(joined.contains(flag), "{flag}");
+        }
+
+        let missing = vec!["tmux".to_owned()];
+        let error = command_error(&sandbox_with(&sandbox, &missing), &env);
+        assert_eq!(error.code, "PRECONDITIONS_CHANGED");
+        let x11 = vec!["x11".to_owned()];
+        let remote = |k: &str| (k == "DISPLAY").then(|| "remote:0".into());
+        assert!(
+            command_error(&sandbox_with(&sandbox, &x11), &remote)
+                .message
+                .contains("local DISPLAY")
+        );
+        let file = dir.path().join("plain");
+        fs::write(&file, "").unwrap();
+        let fake = |k: &str| (k == "SSH_AUTH_SOCK").then(|| file.clone().into_os_string());
+        let agent_only = vec!["ssh-agent".to_owned()];
+        assert!(
+            command_error(&sandbox_with(&sandbox, &agent_only), &fake)
+                .message
+                .contains("wrong type")
+        );
+    }
+
+    fn sandbox_with<'a>(base: &Sandbox, binds: &'a [String]) -> Sandbox<'a> {
+        Sandbox {
+            store: base.store.clone(),
+            mappings: base.mappings.clone(),
+            extra: base.extra.clone(),
+            binds,
+            project: base.project.clone(),
+            home: base.home.clone(),
+            uid: base.uid,
+            path: base.path.clone(),
+        }
+    }
+
+    fn command_error(sandbox: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Failure {
+        command(Path::new("bwrap"), sandbox, env).unwrap_err()
+    }
+}
