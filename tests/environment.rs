@@ -116,6 +116,14 @@ case " $* " in
   *unrelated.timer*)
     printf 'LoadState=loaded\nActiveState=active\nInvocationID=%s\n' "$(cat "$root/timer-invocation")"
     exit 0 ;;
+  *app.slice*)
+    printf 'LoadState=loaded\nActiveState=active\nFragmentPath=%s\n' "$(cat "$root/slice-fragment")"
+    if [ -f "$root/worker-running" ]; then
+      printf 'RequiredBy=vug-demo.service vug-apply-00000000-0000-4000-8000-000000000001.service\n'
+    else
+      printf 'RequiredBy=vug-demo.service\n'
+    fi
+    exit 0 ;;
 esac
 for name do :; done
 link="$HOME/.config/systemd/user/$name"
@@ -123,6 +131,9 @@ if [ -L "$link" ]; then
   printf 'LoadState=loaded\nFragmentPath=%s\nNames=%s\nCanReload=yes\n' "$link" "$name"
 else
   printf 'LoadState=not-found\n'
+fi
+if [ "$name" = vug-demo.service ] && [ -f "$root/slice-fragment" ]; then
+  printf 'Requires=app.slice\n'
 fi
 if [ "${name#vug-credentials-}" != "$name" ]; then
   printf 'ActiveState=inactive\n'
@@ -639,6 +650,25 @@ fn managed_unit_activity_is_scoped_and_rechecked() {
         fs::read_to_string(f.path("home/.config/systemd/user/vug-demo.service")).unwrap(),
         definition
     );
+}
+
+#[test]
+fn transient_worker_on_shared_dependency_does_not_invalidate_plan() {
+    let f = Fixture::with_unit();
+    fs::write(f.path("slice-fragment"), "/etc/systemd/user/app.slice").unwrap();
+    let plan = f.plan();
+    fs::write(f.path("worker-running"), "").unwrap();
+    let (output, status) = f.perform(&plan, 1);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output);
+    assert_eq!(status["state"], "succeeded");
+
+    f.unit("vug-demo.service", "two", "restart", false);
+    let plan = f.plan();
+    fs::write(f.path("slice-fragment"), "/run/systemd/user/app.slice").unwrap();
+    let (output, status) = f.perform(&plan, 2);
+    assert_eq!(output.status.code(), Some(254), "{:?}", output);
+    assert_eq!(status["code"], "PRECONDITIONS_CHANGED");
+    assert_eq!(status["active_generation"], 1);
 }
 
 #[test]

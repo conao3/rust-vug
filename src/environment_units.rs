@@ -507,6 +507,23 @@ fn unit_fields(state: &UnitState, activity: bool) -> Value {
     json!({"definition":fields, "owner":unit_owner(state)})
 }
 
+fn related_fields(state: &UnitState) -> Value {
+    // Other users of a dependency (such as a worker joining app.slice) are not in scope.
+    let definition = [
+        "Id",
+        "Names",
+        "LoadState",
+        "FragmentPath",
+        "SourcePath",
+        "DropInPaths",
+        "NeedDaemonReload",
+    ]
+    .map(|key| (key, state.get(key)))
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    json!({"definition":definition, "owner":unit_owner(state)})
+}
+
 fn unit_owner(state: &UnitState) -> &'static str {
     let p = state.get("FragmentPath");
     if p.contains("-home-manager-") {
@@ -596,7 +613,7 @@ fn related(
             )));
         }
         seen.entry(target)
-            .or_insert_with(|| unit_fields(&dependency, false));
+            .or_insert_with(|| related_fields(&dependency));
     }
     Ok(())
 }
