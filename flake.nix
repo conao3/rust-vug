@@ -11,6 +11,7 @@
       url = "github:conao3/lean-leanfran/420a7dce66dda3cbfd03b884d453cb8de63a0fc6";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane/692f7e9ef2ece8125b466f66f2af532b3edaed0d";
   };
   outputs =
     inputs:
@@ -74,21 +75,32 @@
               license = pkgs.lib.licenses.asl20;
             };
           };
-          packages.static = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
-            pname = "vug";
-            version = "0.2.29";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            LEANFRAN_OFFLINE = "1";
-            nativeBuildInputs = [ pkgs.pkgsStatic.buildPackages.pkg-config ];
-            buildInputs = [ pkgs.pkgsStatic.zstd ];
-            VUG_BUNDLED_BWRAP = "1";
-            doCheck = false;
-            postInstall = ''
-              install -m 0555 ${pkgs.pkgsStatic.bubblewrap}/bin/bwrap $out/bin/vug-bwrap
-            '';
-            meta.license = pkgs.lib.licenses.asl20;
-          };
+          packages.static =
+            let
+              craneLib = inputs.crane.mkLib pkgs.pkgsStatic;
+              args = {
+                pname = "vug";
+                version = "0.2.29";
+                src = ./.;
+                strictDeps = true;
+                LEANFRAN_OFFLINE = "1";
+                ZSTD_SYS_USE_PKG_CONFIG = "1";
+                nativeBuildInputs = [ pkgs.pkgsStatic.buildPackages.pkg-config ];
+                buildInputs = [ pkgs.pkgsStatic.zstd ];
+                VUG_BUNDLED_BWRAP = "1";
+                doCheck = false;
+              };
+            in
+            craneLib.buildPackage (
+              args
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly args;
+                postInstall = ''
+                  install -m 0555 ${pkgs.pkgsStatic.bubblewrap}/bin/bwrap $out/bin/vug-bwrap
+                '';
+                meta.license = pkgs.lib.licenses.asl20;
+              }
+            );
           packages.release =
             pkgs.runCommand "vug-release"
               {
