@@ -77,7 +77,8 @@ let
     in
     if r.recipe == "nix-package" then
       (lib.attrByPath r.attr null base).overrideAttrs (old: {
-        inherit (r) version src;
+        inherit (r) version;
+        inherit src;
         patches = (old.patches or [ ]) ++ patches;
       })
     else
