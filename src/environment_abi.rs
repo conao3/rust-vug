@@ -55,7 +55,19 @@ pub fn parse(bytes: &[u8]) -> Option<Elf> {
         match kind {
             1 => loads.push((vaddr, offset, size)),
             2 => dynamic = Some((offset, size)),
-            3 => elf.interp = Some(cstr(bytes, usize::try_from(offset).ok()?)?),
+            3 => {
+                if elf.interp.is_some() {
+                    return None;
+                }
+                let start = usize::try_from(offset).ok()?;
+                let len = usize::try_from(size).ok()?;
+                let segment = bytes.get(start..start.checked_add(len)?)?;
+                let end = segment.iter().position(|c| *c == 0)?;
+                if end == 0 {
+                    return None;
+                }
+                elf.interp = Some(String::from_utf8(segment[..end].to_vec()).ok()?);
+            }
             _ => {}
         }
     }
@@ -342,9 +354,45 @@ fn executables(
 pub fn check_package(store: &Store, outputs: &[&str], plugins: &[PathBuf]) -> Result<(), String> {
     let mut found = vec![];
     for output in outputs {
+        let root = Path::new(output);
+        let raw_actual = store
+            .actual(root)
+            .ok_or_else(|| format!("{} is not in the store", root.display()))?;
+        match fs::symlink_metadata(&raw_actual) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot discover executables at {}: {e}",
+                    root.display()
+                ));
+            }
+        }
+        let real_root = store
+            .resolve(root)
+            .ok_or_else(|| format!("{} does not resolve to a path in the store", root.display()))?;
+        let actual_root = store
+            .actual(&real_root)
+            .ok_or_else(|| format!("{} is not in the store", real_root.display()))?;
+        let metadata = fs::metadata(&actual_root)
+            .map_err(|e| format!("cannot discover executables at {}: {e}", root.display()))?;
+        if metadata.is_file() {
+            let bytes = fs::read(&actual_root)
+                .map_err(|e| format!("cannot discover executables at {}: {e}", root.display()))?;
+            if bytes.starts_with(ELF_MAGIC) {
+                found.push(root.to_path_buf());
+            }
+            continue;
+        }
+        if !metadata.is_dir() {
+            return Err(format!(
+                "{} is neither a regular file nor a directory",
+                root.display()
+            ));
+        }
         let mut visited = BTreeSet::new();
         for dir in ["bin", "libexec"] {
-            executables(store, Path::new(output).join(dir), &mut found, &mut visited)?;
+            executables(store, root.join(dir), &mut found, &mut visited)?;
         }
     }
     if found.is_empty()
@@ -473,7 +521,11 @@ mod tests {
         b.extend(ph(1, 0, total as u64));
         b.extend(ph(2, dyn_off as u64, ((dynamic.len()) * 16) as u64));
         if let Some(at) = interp_at {
-            b.extend(ph(3, str_off as u64 + at, 1));
+            b.extend(ph(
+                3,
+                str_off as u64 + at,
+                (interp.unwrap().len() + 1) as u64,
+            ));
         }
         for (tag, value) in dynamic {
             b.extend(tag.to_le_bytes());
@@ -942,6 +994,60 @@ mod tests {
             )),
             "{error}"
         );
+    }
+
+    #[test]
+    fn single_file_outputs_pass_and_invalid_output_roots_fail() {
+        let (dir, store) = store();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("escape"), b"nope").unwrap();
+
+        // A valid single-file text/script output (like nixpkgs writeTextFile) must not fail with ENOTDIR.
+        fs::write(dir.path().join("single-script"), b"#!/bin/sh\necho ok\n").unwrap();
+        check_package(&store, &["/nix/store/single-script"], &[]).unwrap();
+
+        // Dangling and escaping output root symlinks must fail even when bin/libexec do not exist.
+        std::os::unix::fs::symlink("missing", dir.path().join("dangling-root")).unwrap();
+        let err = check_package(&store, &["/nix/store/dangling-root"], &[]).unwrap_err();
+        assert!(
+            err.contains("/nix/store/dangling-root does not resolve to a path in the store"),
+            "{err}"
+        );
+
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escaping-root")).unwrap();
+        let err = check_package(&store, &["/nix/store/escaping-root"], &[]).unwrap_err();
+        assert!(
+            err.contains("/nix/store/escaping-root does not resolve to a path in the store"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_pt_interp_is_rejected() {
+        let first = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc/lib/ld-linux-x86-64.so.2\0";
+        let second =
+            b"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-glibc/lib/ld-linux-x86-64.so.2\0";
+        let mut bytes = vec![0u8; 64 + 2 * 56];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        bytes[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        let off1 = bytes.len() as u64;
+        bytes.extend_from_slice(first);
+        let off2 = bytes.len() as u64;
+        bytes.extend_from_slice(second);
+        for (i, (off, len)) in [(off1, first.len() as u64), (off2, second.len() as u64)]
+            .into_iter()
+            .enumerate()
+        {
+            let ph = 64 + i * 56;
+            bytes[ph..ph + 4].copy_from_slice(&3u32.to_le_bytes());
+            bytes[ph + 8..ph + 16].copy_from_slice(&off.to_le_bytes());
+            bytes[ph + 32..ph + 40].copy_from_slice(&len.to_le_bytes());
+        }
+        assert!(parse(&bytes).is_none());
     }
 
     #[test]
