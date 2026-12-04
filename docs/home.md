@@ -108,13 +108,21 @@ maps every tracked file to its SHA-256. The record
 system, nixpkgs revision, attribute (one name) and outputs; its recipe
 (`nix-package` overrides the nixpkgs package's source and patches,
 `unpack-elf` unpacks the source and patches its ELF files) is applied as a
-nixpkgs overlay, and its outputs are resolved from the same caches.
+nixpkgs overlay at its full attribute path, overriding the derivation of the
+previous layer so packages evaluated from the overlaid set use it, and its
+outputs are resolved from the same caches.
 
 Before writing, the closure is substituted into the CI store (no builds) and
 every ELF file under `bin/` and `libexec/` of each locked output is checked as
 one process: following `PT_INTERP`, `DT_NEEDED` and `RPATH`/`RUNPATH`, each
-SONAME must come from a single store path. The libraries an FHS profile maps
-under `usr/lib*` must likewise provide each SONAME from one store path.
+SONAME must come from a single store path. A `DT_RUNPATH` tag, even an empty
+one, disables `DT_RPATH`. An entry the search paths do not find is satisfied
+only by a SONAME already loaded along its own chain of loaders, or by the
+interpreter's directory, whose library is then checked in turn. A store
+object that does not parse as ELF fails the check; scripts under `bin/` are
+not processes of their own. The lock declares no plugins, so each process is
+checked without explicit plugins. The libraries an FHS profile maps under
+`usr/lib*` must likewise provide each SONAME from one store path.
 
 A target that cannot be locked fails with `detail.classification`:
 `evaluation_refused` (evaluation threw, for example an unfree or insecure

@@ -830,12 +830,11 @@ fn make_plan(
 fn home_manager_owns(host: &Host, path: &str) -> Result<bool, E> {
     let profile = host.home.join(".local/state/nix/profiles/home-manager");
     let mut bases = vec![profile.join("home-files")];
-    let mut units = drop_ins(&host.home.join(".config/systemd/user"))?;
-    if Path::new("/run/current-system").exists() {
-        let service = format!("/etc/systemd/system/home-manager-{}.service", host.ctx.user);
-        units.push(PathBuf::from(&service));
-        units.extend(entries(Path::new(&format!("{service}.d")))?);
-        units.extend(drop_ins(Path::new("/etc/systemd/user"))?);
+    let service = format!("/etc/systemd/system/home-manager-{}.service", host.ctx.user);
+    let mut units = vec![PathBuf::from(&service)];
+    units.extend(entries(Path::new(&format!("{service}.d")))?);
+    for dir in user_unit_dirs(&host.home, std::env::var_os("XDG_DATA_DIRS")) {
+        units.extend(drop_ins(&dir)?);
     }
     for unit in units {
         bases.extend(activation_generations(&unit)?);
@@ -853,6 +852,28 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, E> {
         }
         Err(error) => Err(Failure::io(error)),
     }
+}
+
+/// The user unit directories that can hold Home Manager drop-ins: the user's
+/// configuration, `/etc/systemd/user`, and `systemd/user` under the user's
+/// data directory and each `$XDG_DATA_DIRS` entry (as upstream Home Manager's
+/// `startAsUserService` places them).
+fn user_unit_dirs(home: &Path, data_dirs: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let data_dirs = data_dirs
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    [
+        home.join(".config/systemd/user"),
+        PathBuf::from("/etc/systemd/user"),
+        home.join(".local/share/systemd/user"),
+    ]
+    .into_iter()
+    .chain(
+        std::env::split_paths(&data_dirs)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("systemd/user")),
+    )
+    .collect()
 }
 
 /// The files in each `*.d` drop-in directory of a systemd unit directory.
@@ -889,10 +910,26 @@ fn placed(bases: &[PathBuf], path: &str) -> Result<bool, E> {
 /// upstream NixOS `hm-setup-env` wrapper, or one named inside a store script
 /// the unit runs.
 fn activation_generations(unit: &Path) -> Result<Vec<PathBuf>, E> {
+    // A drop-in linked from Home Manager's files is owned by the generation
+    // its link targets name, whatever the file says.
+    let mut bases = vec![];
+    let mut link = unit.to_owned();
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&link) else {
+            break;
+        };
+        link = link.parent().unwrap_or(Path::new("/")).join(target);
+        bases.extend(generations_in(&link.to_string_lossy()));
+    }
+    if let Ok(real) = fs::canonicalize(unit) {
+        bases.extend(generations_in(&real.to_string_lossy()));
+    }
     let Some(text) = read_small(unit)? else {
-        return Ok(vec![]);
+        bases.sort();
+        bases.dedup();
+        return Ok(bases);
     };
-    let mut bases = generations_in(&text);
+    bases.extend(generations_in(&text));
     for script in store_tokens(&text) {
         let script = Path::new(script);
         if script.is_file()
@@ -1088,7 +1125,7 @@ fn save_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), E> {
 
 #[cfg(test)]
 mod ownership_tests {
-    use super::{activation_generations, drop_ins, generations_in, placed};
+    use super::{activation_generations, drop_ins, generations_in, placed, user_unit_dirs};
     use std::fs;
     use std::path::Path;
 
@@ -1161,5 +1198,59 @@ mod ownership_tests {
             [Path::new("/nix/store/xyz-home-manager-files")]
         );
         assert!(drop_ins(&dir.path().join("absent")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn symlinked_drop_ins_are_owned_by_their_link_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let units = dir.path().join("user");
+        fs::create_dir_all(units.join("app.service.d")).unwrap();
+        let link = units.join("app.service.d/override.conf");
+        std::os::unix::fs::symlink(
+            "/nix/store/xyz-home-manager-files/.config/systemd/user/app.service.d/override.conf",
+            &link,
+        )
+        .unwrap();
+        assert_eq!(drop_ins(&units).unwrap(), [link.clone()]);
+        assert_eq!(
+            activation_generations(&link).unwrap(),
+            [Path::new("/nix/store/xyz-home-manager-files")]
+        );
+    }
+
+    #[test]
+    fn xdg_data_dirs_hold_user_drop_ins() {
+        let home = Path::new("/home/alice");
+        let dirs = user_unit_dirs(home, Some("/run/data:relative:/usr/share".into()));
+        assert_eq!(
+            dirs,
+            [
+                home.join(".config/systemd/user"),
+                Path::new("/etc/systemd/user").to_owned(),
+                home.join(".local/share/systemd/user"),
+                Path::new("/run/data/systemd/user").to_owned(),
+                Path::new("/usr/share/systemd/user").to_owned(),
+            ]
+        );
+        assert!(
+            user_unit_dirs(home, None)
+                .contains(&Path::new("/usr/local/share/systemd/user").to_owned())
+        );
+        let data = tempfile::tempdir().unwrap();
+        let units = data.path().join("systemd/user");
+        fs::create_dir_all(units.join("app.service.d")).unwrap();
+        fs::write(
+            units.join("app.service.d/hm.conf"),
+            "[Service]\nExecStart=/nix/store/abc-home-manager-generation/activate\n",
+        )
+        .unwrap();
+        let dirs = user_unit_dirs(home, Some(data.path().as_os_str().to_owned()));
+        let found = drop_ins(&dirs[3]).unwrap();
+        assert_eq!(
+            activation_generations(&found[0]).unwrap(),
+            [Path::new(
+                "/nix/store/abc-home-manager-generation/home-files"
+            )]
+        );
     }
 }

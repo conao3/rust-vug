@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 
 const STORE: &str = "/nix/store";
 const MAX_OBJECTS: usize = 4096;
+const ELF_MAGIC: &[u8] = b"\x7fELF";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Elf {
     pub interp: Option<String>,
     pub needed: Vec<String>,
     pub rpath: Vec<String>,
-    pub runpath: Vec<String>,
+    /// `None` without a `DT_RUNPATH` tag; an empty one still disables `DT_RPATH`.
+    pub runpath: Option<Vec<String>>,
     pub soname: Option<String>,
 }
 
@@ -82,17 +84,16 @@ pub fn parse(bytes: &[u8]) -> Option<Elf> {
             1 => elf.needed.push(string(value)?),
             14 => elf.soname = Some(string(value)?),
             15 | 29 => {
-                let dirs = if tag == 15 {
-                    &mut elf.rpath
+                let dirs = string(value)?
+                    .split(':')
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if tag == 15 {
+                    elf.rpath.extend(dirs);
                 } else {
-                    &mut elf.runpath
-                };
-                dirs.extend(
-                    string(value)?
-                        .split(':')
-                        .filter(|d| !d.is_empty())
-                        .map(str::to_owned),
-                );
+                    elf.runpath.get_or_insert_with(Vec::new).extend(dirs);
+                }
             }
             _ => {}
         }
@@ -122,20 +123,24 @@ impl Store {
 
 /// Checks one process rooted at the ELF executable `exe` (a store path) that
 /// also loads the explicit `plugins`. Every interpreter and `DT_NEEDED` entry
-/// must resolve to a store object, searched the way `ld.so` does: an object's
-/// own `DT_RUNPATH` when it has one, otherwise its `DT_RPATH` followed by the
-/// `DT_RPATH` of each loader that has no `DT_RUNPATH`, then the interpreter's
-/// own directory.
+/// must resolve to a store object that parses as ELF, searched the way `ld.so`
+/// does: an object's own `DT_RUNPATH` when it has the tag, otherwise its
+/// `DT_RPATH` followed by the `DT_RPATH` of each loader that has no
+/// `DT_RUNPATH`, then the interpreter's own directory. An entry the search
+/// cannot find is satisfied only by a SONAME already loaded along its own
+/// chain of loaders (or the interpreter); a library found in the
+/// interpreter's directory is checked like any other.
 pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(), String> {
     struct Pending {
         path: PathBuf,
         name: Option<String>,
         inherited: Vec<String>,
+        loaders: Vec<String>,
     }
     let mut sonames: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-    let mut unresolved = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut defaults = Vec::new();
+    let mut defaults: Vec<String> = Vec::new();
+    let mut interpreters = BTreeSet::new();
     let mut pending: Vec<Pending> = plugins
         .iter()
         .rev()
@@ -144,12 +149,14 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
             path: path.clone(),
             name: None,
             inherited: vec![],
+            loaders: vec![],
         })
         .collect();
     while let Some(Pending {
         path,
         name,
         inherited,
+        mut loaders,
     }) = pending.pop()
     {
         if !seen.insert(path.clone()) {
@@ -166,12 +173,20 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
             ));
         };
         let bytes = fs::read(store.actual(&real).unwrap()).map_err(|e| e.to_string())?;
-        let Some(elf) = parse(&bytes) else {
-            continue;
-        };
+        let elf = parse(&bytes).ok_or_else(|| {
+            format!(
+                "{}: {} is not a loadable ELF object",
+                exe.display(),
+                path.display()
+            )
+        })?;
         let soname = elf.soname.clone().or(name);
-        if let Some(soname) = soname {
-            sonames.entry(soname).or_default().insert(object);
+        if let Some(soname) = &soname {
+            sonames
+                .entry(soname.clone())
+                .or_default()
+                .insert(object.clone());
+            loaders.push(soname.clone());
         }
         let origin = real
             .parent()
@@ -196,57 +211,48 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
             if let Some(dir) = interp.parent() {
                 defaults.push(dir.to_string_lossy().into_owned());
             }
+            let name = interp.file_name().map(|n| n.to_string_lossy().into_owned());
+            interpreters.extend(name.clone());
             pending.push(Pending {
                 path: interp.to_owned(),
-                name: interp.file_name().map(|n| n.to_string_lossy().into_owned()),
+                name,
                 inherited: vec![],
+                loaders: vec![],
             });
         }
-        let (search, chain) = if elf.runpath.is_empty() {
-            let chain = expand(&elf.rpath)
-                .into_iter()
-                .chain(inherited)
-                .collect::<Vec<_>>();
-            (chain.clone(), chain)
-        } else {
-            (expand(&elf.runpath), inherited)
+        let (search, chain) = match &elf.runpath {
+            None => {
+                let chain = expand(&elf.rpath)
+                    .into_iter()
+                    .chain(inherited)
+                    .collect::<Vec<_>>();
+                (chain.clone(), chain)
+            }
+            Some(runpath) => (expand(runpath), inherited),
         };
         for needed in &elf.needed {
-            let found = search
-                .iter()
-                .map(|dir| Path::new(dir).join(needed))
-                .find(|candidate| store.object(candidate).is_some());
-            match found {
-                Some(found) => pending.push(Pending {
-                    path: found,
-                    name: Some(needed.clone()),
-                    inherited: chain.clone(),
-                }),
-                None => unresolved.push((path.clone(), needed.clone())),
-            }
-        }
-    }
-    for (path, needed) in unresolved {
-        // ld.so reuses an object already loaded under the same SONAME, and
-        // falls back to the interpreter's own library directory.
-        if sonames.contains_key(&needed) {
-            continue;
-        }
-        let fallback = defaults
-            .iter()
-            .map(|dir| Path::new(dir).join(&needed))
-            .find(|candidate| store.object(candidate).is_some());
-        match fallback.and_then(|f| store.object(&f)) {
-            Some((object, _)) => {
-                sonames.entry(needed).or_default().insert(object);
-            }
-            None => {
-                return Err(format!(
-                    "{}: {} needs {needed}, which does not resolve in the store",
-                    exe.display(),
-                    path.display()
-                ));
-            }
+            let find = |dirs: &[String]| {
+                dirs.iter()
+                    .map(|dir| Path::new(dir).join(needed))
+                    .find(|candidate| store.object(candidate).is_some())
+            };
+            let found = match find(&search) {
+                Some(found) => found,
+                None if loaders.contains(needed) || interpreters.contains(needed) => continue,
+                None => find(&defaults).ok_or_else(|| {
+                    format!(
+                        "{}: {} needs {needed}, which does not resolve in the store",
+                        exe.display(),
+                        path.display()
+                    )
+                })?,
+            };
+            pending.push(Pending {
+                path: found,
+                name: Some(needed.clone()),
+                inherited: chain.clone(),
+                loaders: loaders.clone(),
+            });
         }
     }
     for (soname, objects) in sonames {
@@ -265,6 +271,20 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
     Ok(())
 }
 
+/// Whether `logical` should be checked as an executable: an ELF file, or a
+/// name that does not resolve (so the check reports it). Scripts and
+/// directories are not processes of their own.
+fn executable(store: &Store, logical: &Path) -> bool {
+    let Some((_, real)) = store.object(logical) else {
+        return true;
+    };
+    let actual = store.actual(&real).unwrap();
+    match fs::read(&actual) {
+        Ok(bytes) => bytes.starts_with(ELF_MAGIC),
+        Err(_) => !actual.is_dir(),
+    }
+}
+
 /// Checks the ELF files under `bin/` and `libexec/` of each output, each with
 /// the explicit plugins declared for its output, and that the libraries an
 /// FHS profile places in `/usr` have one store path per SONAME.
@@ -275,6 +295,12 @@ pub fn check(
     fhs: &[(&str, &str)],
 ) -> Result<(), String> {
     for output in outputs {
+        let loaded = plugins
+            .iter()
+            .filter(|(owner, _)| owner == output)
+            .map(|(_, plugin)| PathBuf::from(plugin))
+            .collect::<Vec<_>>();
+        let mut checked = false;
         for dir in ["bin", "libexec"] {
             let Some(actual) = store.actual(&Path::new(output).join(dir)) else {
                 continue;
@@ -284,13 +310,15 @@ pub fn check(
             };
             for entry in entries.flatten() {
                 let logical = Path::new(output).join(dir).join(entry.file_name());
-                let loaded = plugins
-                    .iter()
-                    .filter(|(owner, _)| owner == output)
-                    .map(|(_, plugin)| PathBuf::from(plugin))
-                    .collect::<Vec<_>>();
-                check_process(store, &logical, &loaded)?;
+                if executable(store, &logical) {
+                    check_process(store, &logical, &loaded)?;
+                    checked = true;
+                }
             }
+        }
+        // An output without executables still loads its plugins together.
+        if !checked && let Some((first, rest)) = loaded.split_first() {
+            check_process(store, first, rest)?;
         }
     }
     let mut sonames: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
@@ -310,12 +338,18 @@ pub fn check(
             let Some((object, real)) = store.object(&file) else {
                 continue;
             };
-            let Some(elf) = fs::read(store.actual(&real).unwrap())
-                .ok()
-                .and_then(|b| parse(&b))
-            else {
+            let Ok(bytes) = fs::read(store.actual(&real).unwrap()) else {
                 continue;
             };
+            if !bytes.starts_with(ELF_MAGIC) {
+                continue;
+            }
+            let elf = parse(&bytes).ok_or_else(|| {
+                format!(
+                    "FHS library {} is not a loadable ELF object",
+                    file.display()
+                )
+            })?;
             if let Some(soname) = elf.soname {
                 sonames.entry(soname).or_default().insert(object);
             }
@@ -423,7 +457,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.soname.as_deref(), Some("libx.so.1"));
         assert_eq!(parsed.needed, ["libc.so.6"]);
-        assert_eq!(parsed.runpath, ["/nix/store/a/lib"]);
+        assert_eq!(parsed.runpath, Some(vec!["/nix/store/a/lib".to_owned()]));
         assert!(parsed.rpath.is_empty());
         let parsed = parse(&elf_with(
             None,
@@ -434,7 +468,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(parsed.rpath, ["/nix/store/r/lib"]);
-        assert_eq!(parsed.runpath, ["/nix/store/u/lib"]);
+        assert_eq!(parsed.runpath, Some(vec!["/nix/store/u/lib".to_owned()]));
         assert_eq!(
             parsed.interp.as_deref(),
             Some("/nix/store/g/lib/ld-linux-x86-64.so.2")
@@ -638,5 +672,122 @@ mod tests {
         assert!(error.contains("z1") && error.contains("z2"), "{error}");
         let missing = [("/nix/store/a", "/nix/store/p/lib/absent.so")];
         assert!(check(&store, &["/nix/store/a"], &missing, &[]).is_err());
+    }
+
+    #[test]
+    fn an_empty_runpath_still_disables_rpath() {
+        let (dir, store) = store();
+        put(
+            dir.path(),
+            "/nix/store/z1/lib/libz.so.1",
+            &elf(Some("libz.so.1"), &[], &[]),
+        );
+        let bytes = elf_with(None, &["libz.so.1"], &["/nix/store/z1/lib"], &[""], None);
+        assert_eq!(parse(&bytes).unwrap().runpath, Some(vec![]));
+        assert_eq!(parse(&elf(None, &[], &[])).unwrap().runpath, None);
+        put(dir.path(), "/nix/store/a/bin/app", &bytes);
+        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        assert!(error.contains("needs libz.so.1"), "{error}");
+    }
+
+    #[test]
+    fn unresolved_entries_are_satisfied_only_along_their_loaders() {
+        let (dir, store) = store();
+        let interp = "/nix/store/g/lib/ld-linux-x86-64.so.2";
+        put(
+            dir.path(),
+            interp,
+            &elf(Some("ld-linux-x86-64.so.2"), &[], &[]),
+        );
+        put(
+            dir.path(),
+            "/nix/store/z1/lib/libz.so.1",
+            &elf(Some("libz.so.1"), &[], &[]),
+        );
+        // libfoo needs libz without a search path; another branch loading
+        // libz does not satisfy it.
+        put(
+            dir.path(),
+            "/nix/store/f/lib/libfoo.so",
+            &elf(Some("libfoo.so"), &["libz.so.1"], &[""]),
+        );
+        let app = |needed: &[&str], dirs: &[&str]| elf_with(None, needed, &[], dirs, Some(interp));
+        put(
+            dir.path(),
+            "/nix/store/a/bin/app",
+            &app(
+                &["libfoo.so", "libz.so.1"],
+                &["/nix/store/f/lib", "/nix/store/z1/lib"],
+            ),
+        );
+        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        assert!(error.contains("libfoo.so needs libz.so.1"), "{error}");
+        // A library found in the interpreter's directory is checked in turn.
+        put(
+            dir.path(),
+            "/nix/store/g/lib/libm.so.6",
+            &elf(Some("libm.so.6"), &["libmissing.so"], &[""]),
+        );
+        put(
+            dir.path(),
+            "/nix/store/b/bin/app",
+            &app(&["libm.so.6"], &[""]),
+        );
+        let error = check(&store, &["/nix/store/b"], &[], &[]).unwrap_err();
+        assert!(error.contains("needs libmissing.so"), "{error}");
+        put(
+            dir.path(),
+            "/nix/store/g/lib/libc.so.6",
+            &elf(Some("libc.so.6"), &["ld-linux-x86-64.so.2"], &[""]),
+        );
+        put(
+            dir.path(),
+            "/nix/store/c/bin/app",
+            &app(&["libc.so.6"], &[""]),
+        );
+        assert!(check(&store, &["/nix/store/c"], &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn unparseable_store_objects_fail_and_scripts_are_skipped() {
+        let (dir, store) = store();
+        put(dir.path(), "/nix/store/l/lib/libbad.so", b"\x7fELF broken");
+        put(
+            dir.path(),
+            "/nix/store/a/bin/app",
+            &elf(None, &["libbad.so"], &["/nix/store/l/lib"]),
+        );
+        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        assert!(error.contains("not a loadable ELF"), "{error}");
+        put(dir.path(), "/nix/store/s/bin/run", b"#!/bin/sh\nexit 0\n");
+        assert!(check(&store, &["/nix/store/s"], &[], &[]).is_ok());
+        let fhs = [("/nix/store/l/lib", "usr/lib")];
+        let error = check(&store, &[], &[], &fhs).unwrap_err();
+        assert!(error.contains("not a loadable ELF"), "{error}");
+    }
+
+    #[test]
+    fn plugins_of_an_output_without_executables_are_checked() {
+        let (dir, store) = store();
+        for out in ["z1", "z2"] {
+            put(
+                dir.path(),
+                &format!("/nix/store/{out}/lib/libz.so.1"),
+                &elf(Some("libz.so.1"), &[], &[]),
+            );
+            put(
+                dir.path(),
+                &format!("/nix/store/q/lib/{out}.so"),
+                &elf(None, &["libz.so.1"], &[&format!("/nix/store/{out}/lib")]),
+            );
+        }
+        let one = [("/nix/store/q", "/nix/store/q/lib/z1.so")];
+        assert!(check(&store, &["/nix/store/q"], &one, &[]).is_ok());
+        let both = [
+            ("/nix/store/q", "/nix/store/q/lib/z1.so"),
+            ("/nix/store/q", "/nix/store/q/lib/z2.so"),
+        ];
+        let error = check(&store, &["/nix/store/q"], &both, &[]).unwrap_err();
+        assert!(error.contains("z1") && error.contains("z2"), "{error}");
     }
 }

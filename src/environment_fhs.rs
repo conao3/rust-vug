@@ -57,6 +57,13 @@ fn resolve(source: &Path, roots: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Strin
         .iter()
         .find(|(actual, _)| source.starts_with(actual))
         .ok_or("source is outside the locked store paths")?;
+    let metadata = fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "the locked output {} is itself a symlink",
+            own.display()
+        ));
+    }
     let mut current = root.clone();
     let mut pending: Vec<OsString> = source
         .strip_prefix(root)
@@ -105,7 +112,16 @@ fn resolve(source: &Path, roots: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Strin
         };
         pending.extend(rest.components().rev().map(|c| c.as_os_str().to_owned()));
     }
-    Ok(current)
+    let real = fs::canonicalize(&current).map_err(|e| format!("{}: {e}", current.display()))?;
+    let real_root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !real.starts_with(&real_root) {
+        return Err(format!(
+            "{} resolves outside the locked output {}",
+            source.display(),
+            own.display()
+        ));
+    }
+    Ok(real)
 }
 
 /// The bubblewrap invocation up to (not including) `--` and the program.
@@ -133,7 +149,15 @@ pub fn command(
         &"/tmp",
     ]);
     for (source, target) in &sandbox.store {
-        push(&[&"--ro-bind", source, target]);
+        // A store object that is a symlink is recreated as one, so its target
+        // resolves inside the sandbox instead of being followed by bubblewrap.
+        match fs::symlink_metadata(source) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = fs::read_link(source).map_err(Failure::io)?;
+                push(&[&"--symlink", &link, target]);
+            }
+            _ => push(&[&"--ro-bind", source, target]),
+        }
     }
     for (source, to) in &sandbox.mappings {
         if fs::symlink_metadata(source).is_err() {
@@ -747,5 +771,21 @@ mod tests {
 
     fn command_error(sandbox: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Failure {
         command(Path::new("bwrap"), sandbox, env).unwrap_err()
+    }
+
+    #[test]
+    fn an_output_root_symlink_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("lib")).unwrap();
+        fs::write(outside.join("lib/libx.so"), "x").unwrap();
+        let a = dir.path().join("a");
+        std::os::unix::fs::symlink(&outside, &a).unwrap();
+        let roots = vec![(a.clone(), PathBuf::from("/nix/store/a-out"))];
+        assert!(
+            resolve(&a.join("lib/libx.so"), &roots)
+                .unwrap_err()
+                .contains("itself a symlink")
+        );
     }
 }
