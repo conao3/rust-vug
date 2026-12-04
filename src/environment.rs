@@ -1211,7 +1211,7 @@ mod ownership_tests {
             &link,
         )
         .unwrap();
-        assert_eq!(drop_ins(&units).unwrap(), [link.clone()]);
+        assert_eq!(drop_ins(&units).unwrap(), std::slice::from_ref(&link));
         assert_eq!(
             activation_generations(&link).unwrap(),
             [Path::new("/nix/store/xyz-home-manager-files")]
