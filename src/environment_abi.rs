@@ -165,7 +165,7 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
         if seen.len() > MAX_OBJECTS {
             return Err(format!("{}: too many loaded objects", exe.display()));
         }
-        let Some((object, real)) = store.object(&path) else {
+        let Some((_, real)) = store.object(&path) else {
             return Err(format!(
                 "{}: {} is not in the store",
                 exe.display(),
@@ -185,7 +185,7 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
             sonames
                 .entry(soname.clone())
                 .or_default()
-                .insert(object.clone());
+                .insert(real.clone());
             loaders.push(soname.clone());
         }
         let origin = real
@@ -285,6 +285,40 @@ fn executable(store: &Store, logical: &Path) -> bool {
     }
 }
 
+/// Collects the executables under the store directory `dir`, descending into
+/// subdirectories and symlinked directories once each. An entry that leaves
+/// the store is collected so the check reports it.
+fn executables(
+    store: &Store,
+    dir: &Path,
+    found: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
+) {
+    let Some((_, real)) = store.object(dir) else {
+        return;
+    };
+    if !visited.insert(real.clone()) || visited.len() > MAX_OBJECTS {
+        return;
+    }
+    let Some(Ok(entries)) = store.actual(&real).map(fs::read_dir) else {
+        return;
+    };
+    let mut names = entries.flatten().map(|e| e.file_name()).collect::<Vec<_>>();
+    names.sort();
+    for name in names {
+        let logical = dir.join(name);
+        let is_dir = store
+            .object(&logical)
+            .and_then(|(_, real)| store.actual(&real))
+            .is_some_and(|actual| actual.is_dir());
+        if is_dir {
+            executables(store, &logical, found, visited);
+        } else if executable(store, &logical) {
+            found.push(logical);
+        }
+    }
+}
+
 /// Checks the ELF files under `bin/` and `libexec/` of each output, each with
 /// the explicit plugins declared for its output, and that the libraries an
 /// FHS profile places in `/usr` have one store path per SONAME.
@@ -300,22 +334,20 @@ pub fn check(
             .filter(|(owner, _)| owner == output)
             .map(|(_, plugin)| PathBuf::from(plugin))
             .collect::<Vec<_>>();
-        let mut checked = false;
+        let mut found = vec![];
+        let mut visited = BTreeSet::new();
         for dir in ["bin", "libexec"] {
-            let Some(actual) = store.actual(&Path::new(output).join(dir)) else {
-                continue;
-            };
-            let Ok(entries) = fs::read_dir(actual) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let logical = Path::new(output).join(dir).join(entry.file_name());
-                if executable(store, &logical) {
-                    check_process(store, &logical, &loaded)?;
-                    checked = true;
-                }
-            }
+            executables(
+                store,
+                &Path::new(output).join(dir),
+                &mut found,
+                &mut visited,
+            );
         }
+        for logical in &found {
+            check_process(store, logical, &loaded)?;
+        }
+        let checked = !found.is_empty();
         // An output without executables still loads its plugins together.
         if !checked && let Some((first, rest)) = loaded.split_first() {
             check_process(store, first, rest)?;
@@ -789,5 +821,58 @@ mod tests {
         ];
         let error = check(&store, &["/nix/store/q"], &both, &[]).unwrap_err();
         assert!(error.contains("z1") && error.contains("z2"), "{error}");
+    }
+
+    #[test]
+    fn nested_and_symlinked_executables_are_checked_once() {
+        let (dir, store) = store();
+        put(
+            dir.path(),
+            "/nix/store/n/libexec/tool/sub/app",
+            &elf(None, &["libmissing.so"], &[]),
+        );
+        let bin = dir.path().join("n/bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(".", bin.join("loop")).unwrap();
+        std::os::unix::fs::symlink("../libexec/tool", bin.join("tool")).unwrap();
+        let error = check(&store, &["/nix/store/n"], &[], &[]).unwrap_err();
+        assert!(error.contains("needs libmissing.so"), "{error}");
+        std::os::unix::fs::symlink("/", dir.path().join("n/libexec/escape")).unwrap();
+        fs::remove_dir_all(dir.path().join("n/libexec/tool")).unwrap();
+        let error = check(&store, &["/nix/store/n"], &[], &[]).unwrap_err();
+        assert!(error.contains("not in the store"), "{error}");
+    }
+
+    #[test]
+    fn one_soname_from_two_files_of_one_output_conflicts() {
+        let (dir, store) = store();
+        for sub in ["a", "b"] {
+            put(
+                dir.path(),
+                &format!("/nix/store/z/lib/{sub}/libz.so.1"),
+                &elf(Some("libz.so.1"), &[], &[]),
+            );
+        }
+        put(
+            dir.path(),
+            "/nix/store/f/lib/libfoo.so",
+            &elf(Some("libfoo.so"), &["libz.so.1"], &["/nix/store/z/lib/a"]),
+        );
+        put(
+            dir.path(),
+            "/nix/store/e/bin/app",
+            &elf_with(
+                None,
+                &["libfoo.so", "libz.so.1"],
+                &["/nix/store/f/lib", "/nix/store/z/lib/b"],
+                &[],
+                None,
+            ),
+        );
+        let error = check(&store, &["/nix/store/e"], &[], &[]).unwrap_err();
+        assert!(
+            error.contains("lib/a/libz.so.1") && error.contains("lib/b/libz.so.1"),
+            "{error}"
+        );
     }
 }

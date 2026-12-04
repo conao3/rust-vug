@@ -286,7 +286,6 @@ fn overlay_packages_with(
             || build["outputs"] != json!(package.outputs)
             || (build["visibility"] == "private"
                 && overlay.visibility != crate::declaration::Visibility::Private)
-            || package.attr.len() != 1
         {
             return Err(Failure::invalid(format!(
                 "overlay record for {id} does not match the declared package"
@@ -392,15 +391,30 @@ fn check_abi(lock: &Lock) -> Result<(), E> {
         .map(|m| (format!("{}/{}", m.store_path, m.from), m.to.as_str()))
         .collect();
     let fhs: Vec<(&str, &str)> = fhs.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    let plugins = plugin_paths(lock);
+    let plugins: Vec<(&str, &str)> = plugins.iter().map(|(a, b)| (*a, b.as_str())).collect();
     crate::environment_abi::check(
         &crate::environment_abi::Store {
             root: PathBuf::from("/nix/store"),
         },
         &outputs,
-        &[],
+        &plugins,
         &fhs,
     )
     .map_err(|e| Failure::invalid(format!("ABI check failed: {e}")))
+}
+
+/// Each locked plugin as its output's store path and the plugin's full path.
+fn plugin_paths(lock: &Lock) -> Vec<(&str, String)> {
+    lock.attributes
+        .values()
+        .flat_map(|a| {
+            a.plugins.iter().map(|p| {
+                let root = a.outputs[&p.output].store_path.as_str();
+                (root, format!("{root}/{}", p.path))
+            })
+        })
+        .collect()
 }
 
 pub fn request(declaration: &Declaration, overlay_packages: &[Value]) -> Value {
@@ -524,6 +538,7 @@ pub fn generate(
                 attr: package.attr.clone(),
                 overlay: package.overlay.clone(),
                 outputs: locked,
+                plugins: package.plugins.clone(),
             },
         );
     }
@@ -948,6 +963,67 @@ mod tests {
         assert!(overlay_packages(&declare(&digest), &[]).is_err());
         std::fs::write(dir.path().join("stray"), "x").unwrap();
         assert!(registry_digest(dir.path(), &rev).is_err());
+    }
+
+    #[test]
+    fn a_nested_overlay_attribute_passes_through_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let rev = overlay_registry(dir.path());
+        let digest = registry_digest(dir.path(), &rev).unwrap();
+        let mut value = serde_json::to_value(declaration()).unwrap();
+        value["overlays"] = json!([{"id": "team", "visibility": "private",
+                                    "registry_rev": rev, "digest": digest}]);
+        value["packages"]["tool"] = json!({"attr": ["python3Packages", "tool"],
+            "outputs": ["out"], "overlay": "team", "record": "tool", "version": "1.0"});
+        let declaration = Declaration::parse(value).unwrap();
+        let read = |_: &Path, _: &str, _: &str, _: bool| {
+            Ok((
+                json!({"version": "1.0",
+                       "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "a".repeat(64)},
+                       "build": {"kind": "overlay", "visibility": "private", "recipe": "nix-package",
+                                 "nix_system": "x86_64-linux",
+                                 "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+                                 "nix_attribute": ["python3Packages", "tool"], "outputs": ["out"]}}),
+                vec![],
+            ))
+        };
+        let registry = [format!("team={}", dir.path().display())];
+        let records = overlay_packages_with(&declaration, &registry, read).unwrap();
+        assert_eq!(records[0]["attr"], json!(["python3Packages", "tool"]));
+        assert!(NIX_EXPRESSION.contains("put prev.${builtins.head r.attr}"));
+    }
+
+    #[test]
+    fn declared_plugins_are_validated_and_passed_to_the_abi_check() {
+        let with = |plugins: Value| {
+            let mut value = serde_json::to_value(declaration()).unwrap();
+            value["packages"]["glibc"]["plugins"] = plugins;
+            Declaration::parse(value)
+        };
+        let plugin = json!([{"output": "out", "path": "lib/gconv/UTF-16.so"}]);
+        assert_eq!(
+            with(plugin.clone()).unwrap().packages["glibc"]
+                .plugins
+                .len(),
+            1
+        );
+        for bad in [
+            json!([{"output": "dev", "path": "lib/x.so"}]),
+            json!([{"output": "out", "path": "/nix/store/x.so"}]),
+            json!([{"output": "out", "path": "lib/../x.so"}]),
+            json!([{"output": "out", "path": "lib/x.so", "extra": 1}]),
+            json!([{"output": "out", "path": "a"}, {"output": "out", "path": "a"}]),
+        ] {
+            assert!(with(bad).is_err());
+        }
+        let (_, mut lock) = run(&key(), None).unwrap();
+        assert!(plugin_paths(&lock).is_empty());
+        lock.attributes.get_mut("glibc").unwrap().plugins =
+            with(plugin).unwrap().packages["glibc"].plugins.clone();
+        assert_eq!(
+            plugin_paths(&lock),
+            [(A, format!("{A}/lib/gconv/UTF-16.so"))]
+        );
     }
 
     #[test]

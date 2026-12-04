@@ -120,8 +120,13 @@ one, disables `DT_RPATH`. An entry the search paths do not find is satisfied
 only by a SONAME already loaded along its own chain of loaders, or by the
 interpreter's directory, whose library is then checked in turn. A store
 object that does not parse as ELF fails the check; scripts under `bin/` are
-not processes of their own. The lock declares no plugins, so each process is
-checked without explicit plugins. The libraries an FHS profile maps under
+not processes of their own. A package may declare
+`plugins = [{"output": "lib", "path": "lib/plugin.so"}]` (default `[]`), each
+a clean relative path in one of its declared outputs; `vug record lock` copies
+them to `[attributes.<id>]` in `vug.lock` and checks every process of that
+output, or the plugins alone when the output has no executables, as loading
+them together. Executables are found recursively under `bin/` and `libexec/`,
+following symlinked directories once, and one SONAME must come from one file. The libraries an FHS profile maps under
 `usr/lib*` must likewise provide each SONAME from one store path.
 
 A target that cannot be locked fails with `detail.classification`:
