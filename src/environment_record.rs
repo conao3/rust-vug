@@ -66,9 +66,18 @@ let
     overlays = [ ];
   };
   lib = base.lib;
-  put = set: path: value:
-    if path == [ ] then value
-    else set // { ${builtins.head path} = put set.${builtins.head path} (builtins.tail path) value; };
+  applyAt = final: set: path: make:
+    let
+      k = builtins.head path;
+      rest = builtins.tail path;
+      next = base:
+        if rest == [ ] then make final base
+        else applyAt final base rest make;
+    in
+    if set ? overrideScope then
+      set.overrideScope (_sfinal: sprev: { ${k} = next sprev.${k}; })
+    else
+      set // { ${k} = next set.${k}; };
   recipe = pkgs: prev: r:
     let
       src =
@@ -79,7 +88,7 @@ let
       patches = map (p: builtins.path { inherit (p) path sha256; recursive = false; }) r.patches;
     in
     if r.recipe == "nix-package" then
-      (lib.getAttrFromPath r.attr prev).overrideAttrs (old: {
+      prev.overrideAttrs (old: {
         inherit (r) version;
         inherit src;
         patches = (old.patches or [ ]) ++ patches;
@@ -95,9 +104,17 @@ let
         dontBuild = true;
         installPhase = "runHook preInstall; mkdir -p $out; cp -r . $out; runHook postInstall";
       };
-  pkgs = base.appendOverlays (map (r: final: prev: {
-    ${builtins.head r.attr} = put prev.${builtins.head r.attr} (builtins.tail r.attr) (recipe final prev r);
-  }) (request.overlay_packages or [ ]));
+  pkgs = base.appendOverlays (map (r: final: prev:
+    let
+      head = builtins.head r.attr;
+      rest = builtins.tail r.attr;
+    in
+    {
+      ${head} =
+        if rest == [ ] then recipe final prev.${head} r
+        else applyAt final prev.${head} rest (pkgs: old: recipe pkgs old r);
+    }
+  ) (request.overlay_packages or [ ]));
   redistributable = drv: builtins.all (l: l.redistributable or l.free or true) (lib.toList (drv.meta.license or [ ]));
 in
 builtins.mapAttrs (
@@ -170,7 +187,12 @@ pub fn lock_command(args: &LockArgs) -> Output {
         |index, path| cache.narinfo(&origins[index].1, path, limits),
     )?;
     realise(&lock, &trust, &declaration.profile.id)?;
-    check_abi(&lock)?;
+    check_abi(
+        &lock,
+        &crate::environment_abi::Store {
+            root: PathBuf::from("/nix/store"),
+        },
+    )?;
     write_atomic(&lock_path, &text)?;
     Ok((
         Some(json!({
@@ -378,43 +400,27 @@ fn realise(lock: &Lock, trust: &Trust, profile: &str) -> Result<(), E> {
     Ok(())
 }
 
-fn check_abi(lock: &Lock) -> Result<(), E> {
-    let outputs: Vec<&str> = lock
-        .attributes
-        .values()
-        .flat_map(|a| a.outputs.values().map(|o| o.store_path.as_str()))
-        .collect();
-    let fhs: Vec<(String, &str)> = lock
+fn check_abi(lock: &Lock, store: &crate::environment_abi::Store) -> Result<(), E> {
+    let abi_error = |e| Failure::invalid(format!("ABI check failed: {e}"));
+    for attribute in lock.attributes.values() {
+        let outputs = attribute
+            .outputs
+            .values()
+            .map(|o| o.store_path.as_str())
+            .collect::<Vec<_>>();
+        let plugins = attribute
+            .plugins
+            .iter()
+            .map(|p| Path::new(&attribute.outputs[&p.output].store_path).join(&p.path))
+            .collect::<Vec<_>>();
+        crate::environment_abi::check_package(store, &outputs, &plugins).map_err(abi_error)?;
+    }
+    let fhs = lock
         .fhs_profiles
         .values()
         .flat_map(|p| p.runtime_x86_64.iter())
-        .map(|m| (format!("{}/{}", m.store_path, m.from), m.to.as_str()))
-        .collect();
-    let fhs: Vec<(&str, &str)> = fhs.iter().map(|(a, b)| (a.as_str(), *b)).collect();
-    let plugins = plugin_paths(lock);
-    let plugins: Vec<(&str, &str)> = plugins.iter().map(|(a, b)| (*a, b.as_str())).collect();
-    crate::environment_abi::check(
-        &crate::environment_abi::Store {
-            root: PathBuf::from("/nix/store"),
-        },
-        &outputs,
-        &plugins,
-        &fhs,
-    )
-    .map_err(|e| Failure::invalid(format!("ABI check failed: {e}")))
-}
-
-/// Each locked plugin as its output's store path and the plugin's full path.
-fn plugin_paths(lock: &Lock) -> Vec<(&str, String)> {
-    lock.attributes
-        .values()
-        .flat_map(|a| {
-            a.plugins.iter().map(|p| {
-                let root = a.outputs[&p.output].store_path.as_str();
-                (root, format!("{root}/{}", p.path))
-            })
-        })
-        .collect()
+        .map(|m| (Path::new(&m.store_path).join(&m.from), m.to.as_str()));
+    crate::environment_abi::check_fhs(store, fhs).map_err(abi_error)
 }
 
 pub fn request(declaration: &Declaration, overlay_packages: &[Value]) -> Value {
@@ -990,17 +996,106 @@ mod tests {
         let registry = [format!("team={}", dir.path().display())];
         let records = overlay_packages_with(&declaration, &registry, read).unwrap();
         assert_eq!(records[0]["attr"], json!(["python3Packages", "tool"]));
-        assert!(NIX_EXPRESSION.contains("put prev.${builtins.head r.attr}"));
+    }
+
+    #[test]
+    fn nested_overlay_rebinds_scope_siblings_in_pure_nix_eval() {
+        // Substitute a self-contained package set and request. The evaluator
+        // still runs the production overlay, recipe, and output lookup.
+        let fixture = r#"
+let
+  record = attr: version: {
+    inherit attr version;
+    recipe = "nix-package";
+    source = { url = "unused"; sha256 = "unused"; };
+    patches = [ ];
+  };
+  package = attr: { inherit attr; outputs = [ "out" ]; };
+  request = {
+    overlay_packages = [
+      (record [ "scope" "leaf" ] "scoped")
+      (record [ "plain" "nested" "leaf" ] "nested")
+      (record [ "hello" ] "top")
+    ];
+    packages = {
+      leaf = package [ "scope" "leaf" ];
+      sibling = package [ "scope" "sibling" ];
+      nested = package [ "plain" "nested" "leaf" ];
+      hello = package [ "hello" ];
+    };
+  };
+  mkPackage = name: {
+    out.outPath = name;
+    overrideAttrs = change: mkPackage (change { }).version;
+  };
+  makeScope = make:
+    let scope = make scope // {
+      overrideScope = overlay: makeScope (final: make final // overlay final (make final));
+    };
+    in scope;
+  base = {
+    lib = {
+      attrByPath = path: default: set:
+        if path == [ ] then set
+        else if set ? ${builtins.head path} then
+          base.lib.attrByPath (builtins.tail path) default set.${builtins.head path}
+        else default;
+      toList = value: value;
+    };
+    appendOverlays = overlays:
+      let
+        initial = {
+          scope = makeScope (final: {
+            leaf = mkPackage "base leaf";
+            sibling = final.leaf;
+          });
+          plain.nested.leaf = mkPackage "base nested";
+          hello = mkPackage "base hello";
+        };
+        final = builtins.foldl' (prev: overlay: prev // overlay final prev) initial overlays;
+      in final;
+  };
+"#;
+        let (_, evaluator) = NIX_EXPRESSION.split_once("  lib = base.lib;").unwrap();
+        let expr = format!("{fixture}  lib = base.lib;{evaluator}");
+        let output = Command::new(host::nix())
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "eval",
+                "--store",
+                "dummy://",
+                "--json",
+                "--expr",
+                &expr,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        for (package, version) in [
+            ("leaf", "scoped"),
+            ("sibling", "scoped"),
+            ("nested", "nested"),
+            ("hello", "top"),
+        ] {
+            assert_eq!(result[package]["outputs"]["out"], version, "{result}");
+        }
     }
 
     #[test]
     fn declared_plugins_are_validated_and_passed_to_the_abi_check() {
         let with = |plugins: Value| {
             let mut value = serde_json::to_value(declaration()).unwrap();
+            value["packages"]["glibc"]["outputs"] = json!(["out", "lib"]);
             value["packages"]["glibc"]["plugins"] = plugins;
             Declaration::parse(value)
         };
-        let plugin = json!([{"output": "out", "path": "lib/gconv/UTF-16.so"}]);
+        let plugin = json!([{"output": "lib", "path": "lib/gconv/UTF-16.so"}]);
         assert_eq!(
             with(plugin.clone()).unwrap().packages["glibc"]
                 .plugins
@@ -1017,13 +1112,21 @@ mod tests {
             assert!(with(bad).is_err());
         }
         let (_, mut lock) = run(&key(), None).unwrap();
-        assert!(plugin_paths(&lock).is_empty());
-        lock.attributes.get_mut("glibc").unwrap().plugins =
-            with(plugin).unwrap().packages["glibc"].plugins.clone();
-        assert_eq!(
-            plugin_paths(&lock),
-            [(A, format!("{A}/lib/gconv/UTF-16.so"))]
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::environment_abi::Store {
+            root: dir.path().to_owned(),
+        };
+        assert!(check_abi(&lock, &store).is_ok());
+        let attribute = lock.attributes.get_mut("glibc").unwrap();
+        attribute.outputs.insert(
+            "lib".into(),
+            crate::environment_lock::Output {
+                store_path: B.into(),
+            },
         );
+        attribute.plugins = with(plugin).unwrap().packages["glibc"].plugins.clone();
+        let error = check_abi(&lock, &store).unwrap_err();
+        assert!(error.message.contains(&format!("{B}/lib/gconv/UTF-16.so")));
     }
 
     #[test]

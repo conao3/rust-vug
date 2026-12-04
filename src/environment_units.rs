@@ -743,8 +743,8 @@ fn related(
                 queue.push_back((next.to_owned(), *job, false));
             }
         }
-        // A group's snapshot covers only the reverse relations its job
-        // follows, so a sibling joining an active slice leaves it unchanged.
+        // A group's snapshot covers only the reverse relations followed by
+        // the jobs that reach it. Merge the fields observed by each job.
         let followed = !fields.is_empty();
         let reverse = REVERSE
             .iter()
@@ -752,12 +752,16 @@ fn related(
             .filter(|field| followed && (!group || fields.iter().any(|(f, _)| f == field)))
             .collect::<Vec<_>>();
         let snapshot = related_fields(dependency, &reverse, followed);
-        match seen.get(&target) {
-            Some(old) if !followed || old == &snapshot => (),
-            _ => {
-                seen.insert(target.clone(), snapshot);
-            }
-        }
+        seen.entry(target)
+            .and_modify(|old| {
+                if followed {
+                    old["definition"]
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(snapshot["definition"].as_object().unwrap().clone());
+                }
+            })
+            .or_insert(snapshot);
         expanded.insert(key);
     }
     Ok(())
@@ -1165,6 +1169,40 @@ mod tests {
         let error = check_action(&graph, "start", &["screen.service"]).unwrap_err();
         assert!(error.message.contains("protected unit screen.service"));
         assert!(check_action(&graph, "start", &[]).is_ok());
+    }
+
+    #[test]
+    fn slice_snapshots_keep_stop_side_relations_in_either_visit_order() {
+        for stop_field in ["Conflicts", "PropagatesStopTo"] {
+            let graph = |helpers| {
+                BTreeMap::from([
+                    ("app.service", unit(&[("Wants", helpers)])),
+                    ("start.service", unit(&[("Requires", "app.slice")])),
+                    ("stop.service", unit(&[(stop_field, "app.slice")])),
+                    (
+                        "app.slice",
+                        unit(&[
+                            ("ConsistsOf", "worker.service"),
+                            ("BoundBy", "worker.service"),
+                            ("RequiredBy", "worker.service"),
+                        ]),
+                    ),
+                    ("worker.service", unit(&[])),
+                ])
+            };
+            let stop_first =
+                check_action(&graph("stop.service start.service"), "start", &[]).unwrap();
+            let start_first =
+                check_action(&graph("start.service stop.service"), "start", &[]).unwrap();
+            let start_only = check_action(&graph("start.service"), "start", &[]).unwrap();
+            let definition = &stop_first["app.slice"]["definition"];
+            assert_eq!(definition, &start_first["app.slice"]["definition"]);
+            for field in ["ConsistsOf", "BoundBy", "RequiredBy"] {
+                assert_eq!(definition[field], "worker.service", "{stop_field}: {field}");
+                assert!(start_only["app.slice"]["definition"].get(field).is_none());
+            }
+            assert!(!start_only.contains_key("worker.service"));
+        }
     }
 
     #[test]

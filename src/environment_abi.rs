@@ -111,13 +111,13 @@ impl Store {
         Some(self.root.join(logical.strip_prefix(STORE).ok()?))
     }
 
-    /// The store object that finally holds `logical`, following symlinks.
-    fn object(&self, logical: &Path) -> Option<(PathBuf, PathBuf)> {
+    /// The full store path that finally holds `logical`, following symlinks.
+    fn resolve(&self, logical: &Path) -> Option<PathBuf> {
         let actual = fs::canonicalize(self.actual(logical)?).ok()?;
         let root = fs::canonicalize(&self.root).ok()?;
-        let name = actual.strip_prefix(&root).ok()?.components().next()?;
-        let logical = Path::new(STORE).join(actual.strip_prefix(&root).ok()?);
-        Some((Path::new(STORE).join(name), logical))
+        let relative = actual.strip_prefix(&root).ok()?;
+        relative.components().next()?;
+        Some(Path::new(STORE).join(relative))
     }
 }
 
@@ -165,7 +165,7 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
         if seen.len() > MAX_OBJECTS {
             return Err(format!("{}: too many loaded objects", exe.display()));
         }
-        let Some((_, real)) = store.object(&path) else {
+        let Some(real) = store.resolve(&path) else {
             return Err(format!(
                 "{}: {} is not in the store",
                 exe.display(),
@@ -200,7 +200,7 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
         };
         if let Some(interp) = &elf.interp {
             let interp = Path::new(interp);
-            if store.object(interp).is_none() {
+            if store.resolve(interp).is_none() {
                 return Err(format!(
                     "{}: interpreter {} of {} is not in the store",
                     exe.display(),
@@ -234,7 +234,7 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
             let find = |dirs: &[String]| {
                 dirs.iter()
                     .map(|dir| Path::new(dir).join(needed))
-                    .find(|candidate| store.object(candidate).is_some())
+                    .find(|candidate| store.resolve(candidate).is_some())
             };
             let found = match find(&search) {
                 Some(found) => found,
@@ -271,103 +271,113 @@ pub fn check_process(store: &Store, exe: &Path, plugins: &[PathBuf]) -> Result<(
     Ok(())
 }
 
-/// Whether `logical` should be checked as an executable: an ELF file, or a
-/// name that does not resolve (so the check reports it). Scripts and
-/// directories are not processes of their own.
-fn executable(store: &Store, logical: &Path) -> bool {
-    let Some((_, real)) = store.object(logical) else {
-        return true;
-    };
-    let actual = store.actual(&real).unwrap();
-    match fs::read(&actual) {
-        Ok(bytes) => bytes.starts_with(ELF_MAGIC),
-        Err(_) => !actual.is_dir(),
-    }
-}
-
-/// Collects the executables under the store directory `dir`, descending into
-/// subdirectories and symlinked directories once each. An entry that leaves
-/// the store is collected so the check reports it.
+/// Collects ELF files under an optional output directory. Each resolved
+/// directory is visited once, including directories reached through symlinks.
 fn executables(
     store: &Store,
-    dir: &Path,
+    dir: PathBuf,
     found: &mut Vec<PathBuf>,
     visited: &mut BTreeSet<PathBuf>,
-) {
-    let Some((_, real)) = store.object(dir) else {
-        return;
+) -> Result<(), String> {
+    let discovery_error = |path: &Path, error: std::io::Error| {
+        format!("cannot discover executables at {}: {error}", path.display())
     };
-    if !visited.insert(real.clone()) || visited.len() > MAX_OBJECTS {
-        return;
+    let actual = store
+        .actual(&dir)
+        .ok_or_else(|| format!("{} is not in the store", dir.display()))?;
+    match fs::symlink_metadata(actual) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(discovery_error(&dir, e)),
     }
-    let Some(Ok(entries)) = store.actual(&real).map(fs::read_dir) else {
-        return;
-    };
-    let mut names = entries.flatten().map(|e| e.file_name()).collect::<Vec<_>>();
-    names.sort();
-    for name in names {
-        let logical = dir.join(name);
-        let is_dir = store
-            .object(&logical)
-            .and_then(|(_, real)| store.actual(&real))
-            .is_some_and(|actual| actual.is_dir());
-        if is_dir {
-            executables(store, &logical, found, visited);
-        } else if executable(store, &logical) {
-            found.push(logical);
+    let mut pending = vec![(dir, true)];
+    while let Some((logical, root)) = pending.pop() {
+        let real = store.resolve(&logical).ok_or_else(|| {
+            format!(
+                "{} does not resolve to a path in the store",
+                logical.display()
+            )
+        })?;
+        let actual = store.actual(&real).unwrap();
+        let metadata = fs::metadata(&actual).map_err(|e| discovery_error(&logical, e))?;
+        if root || metadata.is_dir() {
+            if !visited.insert(real) {
+                continue;
+            }
+            if visited.len() > MAX_OBJECTS {
+                return Err(format!(
+                    "{}: executable discovery exceeds {MAX_OBJECTS} directories",
+                    logical.display()
+                ));
+            }
+            let mut names = fs::read_dir(actual)
+                .and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|e| e.file_name()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|e| discovery_error(&logical, e))?;
+            names.sort();
+            pending.extend(
+                names
+                    .into_iter()
+                    .rev()
+                    .map(|name| (logical.join(name), false)),
+            );
+        } else {
+            if !metadata.is_file() {
+                return Err(format!("{} is not a regular file", logical.display()));
+            }
+            let bytes = fs::read(actual).map_err(|e| discovery_error(&logical, e))?;
+            if bytes.starts_with(ELF_MAGIC) {
+                found.push(logical);
+            }
         }
     }
+    Ok(())
 }
 
-/// Checks the ELF files under `bin/` and `libexec/` of each output, each with
-/// the explicit plugins declared for its output, and that the libraries an
-/// FHS profile places in `/usr` have one store path per SONAME.
-pub fn check(
-    store: &Store,
-    outputs: &[&str],
-    plugins: &[(&str, &str)],
-    fhs: &[(&str, &str)],
-) -> Result<(), String> {
+/// Checks each ELF executable with all declared plugins of its package.
+/// If there are no ELF executables, checks the plugins together on their own.
+pub fn check_package(store: &Store, outputs: &[&str], plugins: &[PathBuf]) -> Result<(), String> {
+    let mut found = vec![];
     for output in outputs {
-        let loaded = plugins
-            .iter()
-            .filter(|(owner, _)| owner == output)
-            .map(|(_, plugin)| PathBuf::from(plugin))
-            .collect::<Vec<_>>();
-        let mut found = vec![];
         let mut visited = BTreeSet::new();
         for dir in ["bin", "libexec"] {
-            executables(
-                store,
-                &Path::new(output).join(dir),
-                &mut found,
-                &mut visited,
-            );
-        }
-        for logical in &found {
-            check_process(store, logical, &loaded)?;
-        }
-        let checked = !found.is_empty();
-        // An output without executables still loads its plugins together.
-        if !checked && let Some((first, rest)) = loaded.split_first() {
-            check_process(store, first, rest)?;
+            executables(store, Path::new(output).join(dir), &mut found, &mut visited)?;
         }
     }
+    if found.is_empty()
+        && let Some((first, rest)) = plugins.split_first()
+    {
+        return check_process(store, first, rest);
+    }
+    for logical in &found {
+        check_process(store, logical, plugins)?;
+    }
+    Ok(())
+}
+
+/// Checks that the libraries mapped into an FHS profile resolve each SONAME
+/// to one file in the store.
+pub fn check_fhs<'a>(
+    store: &Store,
+    fhs: impl IntoIterator<Item = (PathBuf, &'a str)>,
+) -> Result<(), String> {
     let mut sonames: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     for (source, to) in fhs {
         if !to.starts_with("usr/lib") {
             continue;
         }
-        let source = Path::new(source);
-        let files: Vec<PathBuf> = match store.actual(source).map(fs::read_dir) {
+        let files: Vec<PathBuf> = match store.actual(&source).map(fs::read_dir) {
             Some(Ok(entries)) => entries
                 .flatten()
                 .map(|e| source.join(e.file_name()))
                 .collect(),
-            _ => vec![source.to_owned()],
+            _ => vec![source],
         };
         for file in files {
-            let Some((object, real)) = store.object(&file) else {
+            let Some(real) = store.resolve(&file) else {
                 continue;
             };
             let Ok(bytes) = fs::read(store.actual(&real).unwrap()) else {
@@ -383,7 +393,7 @@ pub fn check(
                 )
             })?;
             if let Some(soname) = elf.soname {
-                sonames.entry(soname).or_default().insert(object);
+                sonames.entry(soname).or_default().insert(real);
             }
         }
     }
@@ -543,19 +553,17 @@ mod tests {
                 &["/nix/store/z1/lib", "/nix/store/f/lib"],
             ),
         );
-        assert!(check(&store, &["/nix/store/ok"], &[], &[]).is_ok());
-        let error = check(&store, &["/nix/store/bad"], &[], &[]).unwrap_err();
+        assert!(check_package(&store, &["/nix/store/ok"], &[]).is_ok());
+        let error = check_package(&store, &["/nix/store/bad"], &[]).unwrap_err();
         assert!(
             error.contains("libz.so.1") && error.contains("z2"),
             "{error}"
         );
-        let error = check(
+        let error = check_fhs(
             &store,
-            &[],
-            &[],
-            &[
-                ("/nix/store/z1/lib", "usr/lib"),
-                ("/nix/store/z2/lib/libz.so.1", "usr/lib/libz.so.1"),
+            [
+                ("/nix/store/z1/lib".into(), "usr/lib"),
+                ("/nix/store/z2/lib/libz.so.1".into(), "usr/lib/libz.so.1"),
             ],
         )
         .unwrap_err();
@@ -578,14 +586,14 @@ mod tests {
             "/nix/store/a/bin/app",
             &elf(None, &["libmissing.so.1"], &["/nix/store/a/lib"]),
         );
-        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/a"], &[]).unwrap_err();
         assert!(error.contains("needs libmissing.so.1"), "{error}");
         put(
             dir.path(),
             "/nix/store/b/bin/app",
             &elf_with(None, &[], &[], &[], Some("/lib64/ld-linux-x86-64.so.2")),
         );
-        let error = check(&store, &["/nix/store/b"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/b"], &[]).unwrap_err();
         assert!(error.contains("interpreter /lib64"), "{error}");
         put(
             dir.path(),
@@ -608,7 +616,7 @@ mod tests {
                 Some("/nix/store/g/lib/ld-linux-x86-64.so.2"),
             ),
         );
-        assert!(check(&store, &["/nix/store/c"], &[], &[]).is_ok());
+        assert!(check_package(&store, &["/nix/store/c"], &[]).is_ok());
     }
 
     #[test]
@@ -644,7 +652,7 @@ mod tests {
                 None,
             ),
         );
-        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/a"], &[]).unwrap_err();
         assert!(error.contains("z1") && error.contains("z2"), "{error}");
         // Without its own DT_RUNPATH, libbar searches the executable's DT_RPATH.
         put(
@@ -663,7 +671,7 @@ mod tests {
                 None,
             ),
         );
-        assert!(check(&store, &["/nix/store/e"], &[], &[]).is_ok());
+        assert!(check_package(&store, &["/nix/store/e"], &[]).is_ok());
         // DT_RUNPATH on the executable is not inherited by libbar.
         put(
             dir.path(),
@@ -674,12 +682,12 @@ mod tests {
                 &["/nix/store/b/lib", "/nix/store/z1/lib"],
             ),
         );
-        let error = check(&store, &["/nix/store/r"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/r"], &[]).unwrap_err();
         assert!(error.contains("needs libz.so.1"), "{error}");
     }
 
     #[test]
-    fn explicit_plugins_join_the_process() {
+    fn plugins_from_another_output_join_the_executable_process() {
         let (dir, store) = store();
         for out in ["z1", "z2"] {
             put(
@@ -698,12 +706,20 @@ mod tests {
             "/nix/store/p/lib/plugin.so",
             &elf(None, &["libz.so.1"], &["/nix/store/z2/lib"]),
         );
-        assert!(check(&store, &["/nix/store/a"], &[], &[]).is_ok());
-        let plugins = [("/nix/store/a", "/nix/store/p/lib/plugin.so")];
-        let error = check(&store, &["/nix/store/a"], &plugins, &[]).unwrap_err();
-        assert!(error.contains("z1") && error.contains("z2"), "{error}");
-        let missing = [("/nix/store/a", "/nix/store/p/lib/absent.so")];
-        assert!(check(&store, &["/nix/store/a"], &missing, &[]).is_err());
+        assert!(check_package(&store, &["/nix/store/a"], &[]).is_ok());
+        let outputs = ["/nix/store/a", "/nix/store/p"];
+        let plugins = ["/nix/store/p/lib/plugin.so".into()];
+        assert!(check_package(&store, &outputs, &[]).is_ok());
+        assert!(check_package(&store, &outputs[1..], &plugins).is_ok());
+        let error = check_package(&store, &outputs, &plugins).unwrap_err();
+        assert!(
+            error.contains("/nix/store/a/bin/app loads libz.so.1"),
+            "{error}"
+        );
+        assert!(error.contains("/nix/store/z1/lib/libz.so.1"), "{error}");
+        assert!(error.contains("/nix/store/z2/lib/libz.so.1"), "{error}");
+        let missing = ["/nix/store/p/lib/absent.so".into()];
+        assert!(check_package(&store, &outputs, &missing).is_err());
     }
 
     #[test]
@@ -718,7 +734,7 @@ mod tests {
         assert_eq!(parse(&bytes).unwrap().runpath, Some(vec![]));
         assert_eq!(parse(&elf(None, &[], &[])).unwrap().runpath, None);
         put(dir.path(), "/nix/store/a/bin/app", &bytes);
-        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/a"], &[]).unwrap_err();
         assert!(error.contains("needs libz.so.1"), "{error}");
     }
 
@@ -752,7 +768,7 @@ mod tests {
                 &["/nix/store/f/lib", "/nix/store/z1/lib"],
             ),
         );
-        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/a"], &[]).unwrap_err();
         assert!(error.contains("libfoo.so needs libz.so.1"), "{error}");
         // A library found in the interpreter's directory is checked in turn.
         put(
@@ -765,7 +781,7 @@ mod tests {
             "/nix/store/b/bin/app",
             &app(&["libm.so.6"], &[""]),
         );
-        let error = check(&store, &["/nix/store/b"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/b"], &[]).unwrap_err();
         assert!(error.contains("needs libmissing.so"), "{error}");
         put(
             dir.path(),
@@ -777,7 +793,7 @@ mod tests {
             "/nix/store/c/bin/app",
             &app(&["libc.so.6"], &[""]),
         );
-        assert!(check(&store, &["/nix/store/c"], &[], &[]).is_ok());
+        assert!(check_package(&store, &["/nix/store/c"], &[]).is_ok());
     }
 
     #[test]
@@ -789,17 +805,17 @@ mod tests {
             "/nix/store/a/bin/app",
             &elf(None, &["libbad.so"], &["/nix/store/l/lib"]),
         );
-        let error = check(&store, &["/nix/store/a"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/a"], &[]).unwrap_err();
         assert!(error.contains("not a loadable ELF"), "{error}");
         put(dir.path(), "/nix/store/s/bin/run", b"#!/bin/sh\nexit 0\n");
-        assert!(check(&store, &["/nix/store/s"], &[], &[]).is_ok());
-        let fhs = [("/nix/store/l/lib", "usr/lib")];
-        let error = check(&store, &[], &[], &fhs).unwrap_err();
+        assert!(check_package(&store, &["/nix/store/s"], &[]).is_ok());
+        let fhs = [("/nix/store/l/lib".into(), "usr/lib")];
+        let error = check_fhs(&store, fhs).unwrap_err();
         assert!(error.contains("not a loadable ELF"), "{error}");
     }
 
     #[test]
-    fn plugins_of_an_output_without_executables_are_checked() {
+    fn plugins_across_outputs_without_executables_are_checked_together() {
         let (dir, store) = store();
         for out in ["z1", "z2"] {
             put(
@@ -809,17 +825,17 @@ mod tests {
             );
             put(
                 dir.path(),
-                &format!("/nix/store/q/lib/{out}.so"),
+                &format!("/nix/store/{out}/lib/plugin.so"),
                 &elf(None, &["libz.so.1"], &[&format!("/nix/store/{out}/lib")]),
             );
         }
-        let one = [("/nix/store/q", "/nix/store/q/lib/z1.so")];
-        assert!(check(&store, &["/nix/store/q"], &one, &[]).is_ok());
-        let both = [
-            ("/nix/store/q", "/nix/store/q/lib/z1.so"),
-            ("/nix/store/q", "/nix/store/q/lib/z2.so"),
+        let outputs = ["/nix/store/z1", "/nix/store/z2"];
+        let plugins = [
+            "/nix/store/z1/lib/plugin.so".into(),
+            "/nix/store/z2/lib/plugin.so".into(),
         ];
-        let error = check(&store, &["/nix/store/q"], &both, &[]).unwrap_err();
+        assert!(check_package(&store, &outputs, &plugins[..1]).is_ok());
+        let error = check_package(&store, &outputs, &plugins).unwrap_err();
         assert!(error.contains("z1") && error.contains("z2"), "{error}");
     }
 
@@ -835,12 +851,97 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         std::os::unix::fs::symlink(".", bin.join("loop")).unwrap();
         std::os::unix::fs::symlink("../libexec/tool", bin.join("tool")).unwrap();
-        let error = check(&store, &["/nix/store/n"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/n"], &[]).unwrap_err();
         assert!(error.contains("needs libmissing.so"), "{error}");
         std::os::unix::fs::symlink("/", dir.path().join("n/libexec/escape")).unwrap();
+        fs::remove_file(bin.join("tool")).unwrap();
         fs::remove_dir_all(dir.path().join("n/libexec/tool")).unwrap();
-        let error = check(&store, &["/nix/store/n"], &[], &[]).unwrap_err();
-        assert!(error.contains("not in the store"), "{error}");
+        let error = check_package(&store, &["/nix/store/n"], &[]).unwrap_err();
+        assert!(
+            error.contains("/nix/store/n/libexec/escape does not resolve to a path in the store"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fhs_distinguishes_files_with_the_same_soname_inside_one_output() {
+        let (dir, store) = store();
+        let lib = elf(Some("libz.so.1"), &[], &[]);
+        put(dir.path(), "/nix/store/z/lib/first.so", &lib);
+        std::os::unix::fs::symlink("first.so", dir.path().join("z/lib/alias.so")).unwrap();
+        let fhs = || [("/nix/store/z/lib".into(), "usr/lib")];
+        assert!(check_fhs(&store, fhs()).is_ok());
+
+        put(dir.path(), "/nix/store/z/lib/second.so", &lib);
+        let error = check_fhs(&store, fhs()).unwrap_err();
+        assert!(error.contains("FHS libraries provide libz.so.1"), "{error}");
+        assert!(error.contains("/nix/store/z/lib/first.so"), "{error}");
+        assert!(error.contains("/nix/store/z/lib/second.so"), "{error}");
+    }
+
+    #[test]
+    fn executable_discovery_skips_only_missing_optional_roots() {
+        let (dir, store) = store();
+        let outside = tempfile::tempdir().unwrap();
+        let output = dir.path().join("app");
+        fs::create_dir(&output).unwrap();
+        let check = || check_package(&store, &["/nix/store/app"], &[]);
+        assert!(check().is_ok());
+
+        for target in [outside.path(), Path::new("missing")] {
+            let root = output.join("bin");
+            std::os::unix::fs::symlink(target, &root).unwrap();
+            let error = check().unwrap_err();
+            assert!(
+                error.contains("/nix/store/app/bin does not resolve to a path in the store"),
+                "{error}"
+            );
+            fs::remove_file(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn executable_discovery_reports_directory_read_failures() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (dir, store) = store();
+        let root = dir.path().join("app/libexec");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        let check = || check_package(&store, &["/nix/store/app"], &[]);
+        // A privileged test runner can still read the directory.
+        if fs::read_dir(&root).is_err() {
+            let error = check().unwrap_err();
+            assert!(
+                error.contains("cannot discover executables at /nix/store/app/libexec"),
+                "{error}"
+            );
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&root).unwrap();
+        fs::write(&root, b"not a directory").unwrap();
+        let error = check().unwrap_err();
+        assert!(
+            error.contains("cannot discover executables at /nix/store/app/libexec"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn executable_discovery_reports_traversal_limit() {
+        let (dir, store) = store();
+        let bin = dir.path().join("app/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for n in 0..MAX_OBJECTS {
+            fs::create_dir(bin.join(n.to_string())).unwrap();
+        }
+        let error = check_package(&store, &["/nix/store/app"], &[]).unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "executable discovery exceeds {MAX_OBJECTS} directories"
+            )),
+            "{error}"
+        );
     }
 
     #[test]
@@ -869,7 +970,7 @@ mod tests {
                 None,
             ),
         );
-        let error = check(&store, &["/nix/store/e"], &[], &[]).unwrap_err();
+        let error = check_package(&store, &["/nix/store/e"], &[]).unwrap_err();
         assert!(
             error.contains("lib/a/libz.so.1") && error.contains("lib/b/libz.so.1"),
             "{error}"
