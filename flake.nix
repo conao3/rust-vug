@@ -46,35 +46,46 @@
             ];
             LEANFRAN_CLI = "${leanfran}/bin/leanfran";
           };
-          packages.default = pkgs.rustPlatform.buildRustPackage {
-            pname = "vug";
-            version = "0.2.29";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            LEANFRAN_OFFLINE = "1";
-            VUG_BWRAP = "${pkgs.lib.getExe pkgs.bubblewrap}";
-            VUG_NIX = "${pkgs.lib.getExe pkgs.nix}";
-            VUG_NIX_STORE = "${pkgs.lib.getExe' pkgs.nix "nix-store"}";
-            nativeBuildInputs = [
-              pkgs.makeWrapper
-              pkgs.pkg-config
-            ];
-            buildInputs = [ pkgs.zstd ];
-            nativeCheckInputs = [ pkgs.gitMinimal ];
-            postInstall = ''
-              wrapProgram $out/bin/vug \
-                --suffix PATH : ${
-                  pkgs.lib.makeBinPath [
-                    pkgs.gitMinimal
-                    pkgs.openssh
-                  ]
-                }
-            '';
-            meta = {
-              mainProgram = "vug";
-              license = pkgs.lib.licenses.asl20;
-            };
-          };
+          packages.default =
+            let
+              craneLib = inputs.crane.mkLib pkgs;
+              args = {
+                pname = "vug";
+                version = "0.2.29";
+                src = ./.;
+                strictDeps = true;
+                LEANFRAN_OFFLINE = "1";
+                ZSTD_SYS_USE_PKG_CONFIG = "1";
+                VUG_BWRAP = "${pkgs.lib.getExe pkgs.bubblewrap}";
+                VUG_NIX = "${pkgs.lib.getExe pkgs.nix}";
+                VUG_NIX_STORE = "${pkgs.lib.getExe' pkgs.nix "nix-store"}";
+                nativeBuildInputs = [
+                  pkgs.makeWrapper
+                  pkgs.pkg-config
+                ];
+                buildInputs = [ pkgs.zstd ];
+                nativeCheckInputs = [ pkgs.gitMinimal ];
+              };
+            in
+            craneLib.buildPackage (
+              args
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly args;
+                postInstall = ''
+                  wrapProgram $out/bin/vug \
+                    --suffix PATH : ${
+                      pkgs.lib.makeBinPath [
+                        pkgs.gitMinimal
+                        pkgs.openssh
+                      ]
+                    }
+                '';
+                meta = {
+                  mainProgram = "vug";
+                  license = pkgs.lib.licenses.asl20;
+                };
+              }
+            );
           packages.static =
             let
               craneLib = inputs.crane.mkLib pkgs.pkgsStatic;
