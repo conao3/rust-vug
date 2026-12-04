@@ -568,6 +568,11 @@ fn related_fields(state: &UnitState, reverse: bool) -> Value {
     // The members of a grouping unit that no job reaches (such as a worker
     // joining app.slice) are not in scope.
     let fields = if reverse { &REVERSE[..] } else { &[][..] };
+    let activity = if reverse {
+        &["ActiveState", "InvocationID"][..]
+    } else {
+        &[][..]
+    };
     let definition = [
         "Id",
         "Names",
@@ -579,6 +584,7 @@ fn related_fields(state: &UnitState, reverse: bool) -> Value {
     ]
     .map(|key| (key, state.get(key).to_owned()))
     .into_iter()
+    .chain(activity.iter().map(|&key| (key, state.get(key).to_owned())))
     .chain(FORWARD.iter().chain(fields).map(|&key| {
         let names = state
             .get(key)
@@ -655,7 +661,8 @@ fn related(
     for field in COUPLING.iter().chain(&["WantedBy", "Names"]) {
         for target in state.get(field).split_ascii_whitespace() {
             if target != name {
-                queue.push_back((target.to_owned(), reach(field), true));
+                let job = Reach::of(action).along(field).unwrap_or(Reach::Coupled);
+                queue.push_back((target.to_owned(), job, true));
             }
         }
     }
@@ -713,25 +720,23 @@ fn related(
             )));
         }
         // Targets and slices group unrelated units, so only the jobs systemd
-        // propagates through them are followed: a start of an inactive group
-        // pulls in its dependencies and stops its conflicts, and a stop or
-        // restart reaches the units bound to it, such as a slice's members.
-        let fields: &[&str] = match (group, reached) {
-            (false, _) => &COUPLING,
-            (true, Reach::Start) if !dependency.active()? => &[
-                "Requires",
-                "BindsTo",
-                "Wants",
-                "Triggers",
-                "Conflicts",
-                "ConflictedBy",
-            ],
-            (true, Reach::Stop) => &["ConsistsOf", "BoundBy", "RequiredBy", "PropagatesStopTo"],
-            (true, _) => &[],
-        };
-        for field in fields {
+        // propagates through them are followed, whether or not the group is
+        // active: a start pulls in its dependencies and stops its conflicts
+        // (but not its members, such as the other units in app.slice), a stop
+        // reaches the units bound to it, a restart does both, and a reload
+        // follows PropagatesReloadTo. Any other unit is followed along every
+        // coupling.
+        let fields = COUPLING
+            .iter()
+            .filter_map(|&field| match (group, reached) {
+                (true, Reach::Coupled) => None,
+                (true, job) => job.along(field).map(|next| (field, next)),
+                (false, _) => Some((field, Reach::Coupled.along(field).unwrap_or(Reach::Coupled))),
+            })
+            .collect::<Vec<_>>();
+        for (field, job) in &fields {
             for next in dependency.get(field).split_ascii_whitespace() {
-                queue.push_back((next.to_owned(), reach(field), false));
+                queue.push_back((next.to_owned(), *job, false));
             }
         }
         let reverse = !fields.is_empty();
@@ -749,18 +754,50 @@ fn related(
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reach {
+    /// Coupled without a known job: every job the coupling can carry.
     Coupled,
     Start,
     Stop,
+    Restart,
+    Reload,
 }
 
-/// The job a relation carries from a unit to the unit it names.
-fn reach(field: &str) -> Reach {
-    match field {
-        "Requires" | "BindsTo" | "Wants" | "Triggers" => Reach::Start,
-        "ConsistsOf" | "BoundBy" | "RequiredBy" | "PropagatesStopTo" | "Conflicts"
-        | "ConflictedBy" => Reach::Stop,
-        _ => Reach::Coupled,
+const START_SIDE: [&str; 4] = ["Requires", "BindsTo", "Wants", "Triggers"];
+const CONFLICT_SIDE: [&str; 2] = ["Conflicts", "ConflictedBy"];
+const STOP_SIDE: [&str; 4] = ["ConsistsOf", "BoundBy", "RequiredBy", "PropagatesStopTo"];
+
+impl Reach {
+    fn of(action: &str) -> Self {
+        match action {
+            "start" => Self::Start,
+            "stop" => Self::Stop,
+            "restart" => Self::Restart,
+            "reload" => Self::Reload,
+            _ => Self::Coupled,
+        }
+    }
+
+    /// The job systemd queues on the unit `field` names when this unit gets
+    /// `self`, before it prunes redundant jobs: a start or restart pulls in
+    /// the start side and stops conflicts, a stop or restart propagates along
+    /// the stop side, and a reload along `PropagatesReloadTo`.
+    fn along(self, field: &str) -> Option<Self> {
+        let starts = matches!(self, Self::Start | Self::Restart | Self::Coupled);
+        if START_SIDE.contains(&field) {
+            starts.then_some(Self::Start)
+        } else if CONFLICT_SIDE.contains(&field) {
+            starts.then_some(Self::Stop)
+        } else if STOP_SIDE.contains(&field) {
+            match self {
+                Self::Stop => Some(Self::Stop),
+                Self::Restart | Self::Coupled => Some(Self::Restart),
+                _ => None,
+            }
+        } else if field == "PropagatesReloadTo" {
+            matches!(self, Self::Reload | Self::Coupled).then_some(Self::Reload)
+        } else {
+            None
+        }
     }
 }
 
@@ -1002,5 +1039,103 @@ mod tests {
         .unwrap_err();
         assert!(error.message.contains("protected unit db.service"));
         assert!(check(&graph, "app.service", &[]).is_ok());
+    }
+
+    fn check_action(
+        graph: &BTreeMap<&str, UnitState>,
+        action: &str,
+        protected: &[&str],
+    ) -> Result<BTreeMap<String, Value>, E> {
+        let mut seen = BTreeMap::new();
+        let fetch = |name: &str| {
+            graph
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Failure::io(format!("no unit {name}")))
+        };
+        related(
+            &graph["app.service"],
+            "app.service",
+            action,
+            &protected_units(&trust(protected), []),
+            None,
+            &mut seen,
+            &fetch,
+        )?;
+        Ok(seen)
+    }
+
+    #[test]
+    fn starting_an_active_target_reaches_its_conflicts() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Wants", "helper.service")])),
+            ("helper.service", unit(&[("Requires", "mode.target")])),
+            ("mode.target", unit(&[("Conflicts", "screen.service")])),
+            ("screen.service", unit(&[])),
+        ]);
+        for action in ["start", "restart"] {
+            let error = check_action(&graph, action, &["screen.service"]).unwrap_err();
+            assert!(error.message.contains("protected unit screen.service"));
+        }
+        assert!(check_action(&graph, "start", &[]).is_ok());
+    }
+
+    #[test]
+    fn a_propagated_restart_reaches_the_start_side() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Wants", "helper.service")])),
+            ("helper.service", unit(&[("RequiredBy", "session.target")])),
+            ("session.target", unit(&[("Requires", "screen.service")])),
+            ("screen.service", unit(&[])),
+        ]);
+        let error = check_action(&graph, "start", &["screen.service"]).unwrap_err();
+        assert!(error.message.contains("protected unit screen.service"));
+        let seen = check_action(&graph, "start", &[]).unwrap();
+        assert_eq!(
+            seen["session.target"]["definition"]["Requires"],
+            "screen.service"
+        );
+        assert_eq!(
+            seen["session.target"]["definition"]["ActiveState"],
+            "active"
+        );
+    }
+
+    #[test]
+    fn a_propagated_reload_follows_groups() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Wants", "helper.service")])),
+            (
+                "helper.service",
+                unit(&[("PropagatesReloadTo", "web.target")]),
+            ),
+            (
+                "web.target",
+                unit(&[("PropagatesReloadTo", "screen.service")]),
+            ),
+            ("screen.service", unit(&[])),
+        ]);
+        let error = check_action(&graph, "start", &["screen.service"]).unwrap_err();
+        assert!(error.message.contains("protected unit screen.service"));
+    }
+
+    #[test]
+    fn an_active_slice_does_not_reach_its_other_members() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Requires", "app.slice")])),
+            (
+                "app.slice",
+                unit(&[
+                    ("ConsistsOf", "tmux-server.service app.service"),
+                    ("RequiredBy", "tmux-server.service app.service"),
+                    ("Wants", "-.slice"),
+                ]),
+            ),
+            ("-.slice", unit(&[])),
+            ("tmux-server.service", unit(&[])),
+        ]);
+        for action in ["start", "stop", "restart"] {
+            assert!(check_action(&graph, action, &[]).is_ok(), "{action}");
+        }
     }
 }
