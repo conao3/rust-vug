@@ -830,23 +830,40 @@ fn make_plan(
 fn home_manager_owns(host: &Host, path: &str) -> Result<bool, E> {
     let profile = host.home.join(".local/state/nix/profiles/home-manager");
     let mut bases = vec![profile.join("home-files")];
+    let mut units = drop_ins(&host.home.join(".config/systemd/user"))?;
     if Path::new("/run/current-system").exists() {
         let service = format!("/etc/systemd/system/home-manager-{}.service", host.ctx.user);
-        let mut units = vec![PathBuf::from(&service)];
-        match fs::read_dir(format!("{service}.d")) {
-            Ok(entries) => {
-                for entry in entries {
-                    units.push(entry.map_err(Failure::io)?.path());
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(error) => return Err(Failure::io(error)),
-        }
-        for unit in units {
-            bases.extend(activation_generations(&unit)?);
-        }
+        units.push(PathBuf::from(&service));
+        units.extend(entries(Path::new(&format!("{service}.d")))?);
+        units.extend(drop_ins(Path::new("/etc/systemd/user"))?);
+    }
+    for unit in units {
+        bases.extend(activation_generations(&unit)?);
     }
     placed(&bases, path)
+}
+
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, E> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| Ok(entry.map_err(Failure::io)?.path()))
+            .collect(),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(vec![])
+        }
+        Err(error) => Err(Failure::io(error)),
+    }
+}
+
+/// The files in each `*.d` drop-in directory of a systemd unit directory.
+fn drop_ins(units: &Path) -> Result<Vec<PathBuf>, E> {
+    let mut files = vec![];
+    for dir in entries(units)? {
+        if dir.extension().is_some_and(|e| e == "d") && dir.is_dir() {
+            files.extend(entries(&dir)?);
+        }
+    }
+    Ok(files)
 }
 
 /// Whether any base places `path` or one of its ancestor directories or links.
@@ -867,20 +884,66 @@ fn placed(bases: &[PathBuf], path: &str) -> Result<bool, E> {
     Ok(false)
 }
 
+/// The `home-files` of every Home Manager generation a unit file or drop-in
+/// activates: an `<generation>/activate` command, a generation passed to the
+/// upstream NixOS `hm-setup-env` wrapper, or one named inside a store script
+/// the unit runs.
 fn activation_generations(unit: &Path) -> Result<Vec<PathBuf>, E> {
-    let text = match fs::read_to_string(unit) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        Err(error) => return Err(Failure::io(error)),
+    let Some(text) = read_small(unit)? else {
+        return Ok(vec![]);
     };
-    Ok(text
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '='))
-        .filter_map(|file| {
-            file.strip_suffix("/activate")
-                .filter(|p| p.starts_with("/nix/store/"))
+    let mut bases = generations_in(&text);
+    for script in store_tokens(&text) {
+        let script = Path::new(script);
+        if script.is_file()
+            && let Some(text) = read_small(script)?
+        {
+            bases.extend(generations_in(&text));
+        }
+    }
+    bases.sort();
+    bases.dedup();
+    Ok(bases)
+}
+
+fn read_small(path: &Path) -> Result<Option<String>, E> {
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= 1 << 20 => (),
+        Ok(_) => return Ok(None),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(Failure::io(error)),
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Failure::io(error)),
+    }
+}
+
+fn store_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '=' | ';' | '(' | ')' | '$' | '{' | '}')
+    })
+    .filter(|token| token.starts_with("/nix/store/"))
+}
+
+fn generations_in(text: &str) -> Vec<PathBuf> {
+    store_tokens(text)
+        .filter_map(|token| {
+            let object = token.splitn(5, '/').take(4).collect::<Vec<_>>().join("/");
+            if let Some(generation) = token.strip_suffix("/activate") {
+                Some(Path::new(generation).join("home-files"))
+            } else if object.ends_with("-home-manager-generation") {
+                Some(Path::new(&object).join("home-files"))
+            } else if object.ends_with("-home-manager-files") {
+                Some(PathBuf::from(object))
+            } else {
+                None
+            }
         })
-        .map(|generation| Path::new(generation).join("home-files"))
-        .collect())
+        .collect()
 }
 
 pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
@@ -1025,8 +1088,9 @@ fn save_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), E> {
 
 #[cfg(test)]
 mod ownership_tests {
-    use super::{activation_generations, placed};
+    use super::{activation_generations, drop_ins, generations_in, placed};
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn home_manager_owns_ancestors_and_drop_in_generations() {
@@ -1050,5 +1114,52 @@ mod ownership_tests {
                 "/nix/store/abc-home-manager-generation/home-files"
             )]
         );
+    }
+
+    #[test]
+    fn home_manager_wrappers_and_user_drop_ins_name_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = "/nix/store/abc-home-manager-generation";
+        // Upstream NixOS module: ExecStart=<hm-setup-env> <generation>.
+        let service = dir.path().join("home-manager-alice.service");
+        fs::write(
+            &service,
+            format!("[Service]\nExecStart=/nix/store/def-hm-setup-env {generation}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            activation_generations(&service).unwrap(),
+            [Path::new(generation).join("home-files")]
+        );
+        // A wrapper script on disk that runs `<generation>/activate`.
+        let script = dir.path().join("wrapper");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nexec \"{generation}/activate\"\n"),
+        )
+        .unwrap();
+        let unit = dir.path().join("wrapped.service");
+        fs::write(
+            &unit,
+            format!("[Service]\nExecStart={}\n", script.display()),
+        )
+        .unwrap();
+        assert!(generations_in(&fs::read_to_string(&unit).unwrap()).is_empty());
+        // User-service drop-ins linked from the Home Manager files derivation.
+        let units = dir.path().join("user");
+        fs::create_dir_all(units.join("app.service.d")).unwrap();
+        fs::create_dir_all(units.join("plain.service")).unwrap();
+        fs::write(
+            units.join("app.service.d/override.conf"),
+            "# /nix/store/xyz-home-manager-files/.config/systemd/user/app.service.d/override.conf\n",
+        )
+        .unwrap();
+        let found = drop_ins(&units).unwrap();
+        assert_eq!(found, [units.join("app.service.d/override.conf")]);
+        assert_eq!(
+            activation_generations(&found[0]).unwrap(),
+            [Path::new("/nix/store/xyz-home-manager-files")]
+        );
+        assert!(drop_ins(&dir.path().join("absent")).unwrap().is_empty());
     }
 }

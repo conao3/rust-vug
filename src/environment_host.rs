@@ -194,30 +194,6 @@ impl UnitState {
             _ => Err(Failure::invalid("unit activity is changing")),
         }
     }
-    pub fn related(&self, name: &str) -> BTreeSet<String> {
-        [
-            "Names",
-            "PartOf",
-            "ConsistsOf",
-            "BindsTo",
-            "BoundBy",
-            "Requires",
-            "RequiredBy",
-            "Wants",
-            "WantedBy",
-            "Conflicts",
-            "ConflictedBy",
-            "Triggers",
-            "TriggeredBy",
-            "PropagatesReloadTo",
-            "PropagatesStopTo",
-        ]
-        .iter()
-        .flat_map(|field| self.get(field).split_ascii_whitespace())
-        .filter(|n| *n != name)
-        .map(str::to_owned)
-        .collect()
-    }
 }
 
 pub fn pin_objects(

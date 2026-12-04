@@ -393,6 +393,7 @@ fn check_abi(lock: &Lock) -> Result<(), E> {
             root: PathBuf::from("/nix/store"),
         },
         &outputs,
+        &[],
         &fhs,
     )
     .map_err(|e| Failure::invalid(format!("ABI check failed: {e}")))
