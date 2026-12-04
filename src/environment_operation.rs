@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -271,11 +272,11 @@ impl Operation {
         &mut self,
         host: &Host,
         plan: &units::UnitPlan,
-        trust: &crate::environment_lock::Trust,
+        protected: &BTreeSet<String>,
     ) -> Result<(), E> {
         let target = format!("job:{}", plan.name);
         self.event("intent", &target, None)?;
-        if let Err(error) = units::run_job(host, plan, trust) {
+        if let Err(error) = units::run_job(host, plan, protected) {
             self.event("error", &target, Some(error.code))?;
             return Err(error);
         }
@@ -696,12 +697,13 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
             host::systemctl(&["daemon-reload"]).map(|_| ())
         })?;
     }
+    let protected = units::protected_units(&checked.trust, plan_protected(&plan.fixed.units));
     for (i, unit) in plan.fixed.units.iter().enumerate() {
         if unit.after == unit.before.leaf {
             continue;
         }
         let result = if unit_job(&unit.action) {
-            op.job(host, unit, &checked.trust)
+            op.job(host, unit, &protected)
         } else {
             Ok(())
         };
@@ -978,7 +980,8 @@ fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(),
             .map(|n| env::manifest(host, plan.id(), n))
             .transpose()?
             .and_then(|prior| prior.units.get(&unit.name)?.credential_unit.clone());
-        op.job(host, &undo, &trust)?;
+        let protected = units::protected_units(&trust, plan_protected(&plan.fixed.units));
+        op.job(host, &undo, &protected)?;
     }
     if uncertain {
         return Err(Failure::io(
@@ -1010,4 +1013,11 @@ pub fn needed_generations(
         }
     }
     Ok(keep)
+}
+
+fn plan_protected(plans: &[units::UnitPlan]) -> impl Iterator<Item = &str> {
+    plans
+        .iter()
+        .filter(|u| u.protected)
+        .map(|u| u.name.as_str())
 }

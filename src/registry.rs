@@ -110,16 +110,23 @@ pub struct Report {
 }
 
 pub fn source_url(value: &str) -> Option<Url> {
+    // Only RFC 3986 characters: no controls, whitespace, quotes, or braces, so a
+    // URL can never close or interpolate (`${`) a Nix string.
+    let rfc3986 = value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b));
+    if !rfc3986 {
+        return None;
+    }
     let url = Url::parse(value).ok()?;
-    let safe = !value.contains(['\\', '\0', '\r', '\n'])
-        && url.host().is_some()
+    let safe = url.host().is_some()
         && (url.username().is_empty() || (url.scheme() == "git+ssh" && url.username() == "git"))
         && url.password().is_none()
         && url.fragment().is_none()
         && url.query().is_none()
         && !["%2e", "%2f", "%5c", "%25", "%00"]
             .iter()
-            .any(|s| url.path().to_ascii_lowercase().contains(s));
+            .any(|s| value.to_ascii_lowercase().contains(s));
     (safe && matches!(url.scheme(), "https" | "git+ssh")).then_some(url)
 }
 
@@ -409,4 +416,37 @@ pub fn check_tree(root: &Path) -> Report {
         report.errors.push(error);
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_url;
+
+    #[test]
+    fn source_urls_admit_only_plain_rfc3986_characters() {
+        for good in [
+            "https://example.com/owner/repo/archive/v1.0.tar.gz",
+            "git+ssh://git@example.com/owner/repo",
+        ] {
+            assert!(source_url(good).is_some(), "{good}");
+        }
+        for bad in [
+            "https://example.com/${builtins.readFile /etc/passwd}",
+            "https://example.com/a${x}",
+            "https://example.com/a\"+b",
+            "https://example.com/a b",
+            "https://example.com/a\tb",
+            "https://example.com/a\u{7f}",
+            "https://example.com/caf\u{e9}",
+            "https://example.com/a\\b",
+            "https://example.com/a`b",
+            "https://example.com/a{b}",
+            "https://example.com/a|b",
+            "https://example.com/a<b>",
+            "https://example.com/a?b",
+            "https://example.com/%2e%2e/a",
+        ] {
+            assert!(source_url(bad).is_none(), "{bad:?}");
+        }
+    }
 }

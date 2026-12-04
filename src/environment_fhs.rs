@@ -50,10 +50,10 @@ pub struct Sandbox<'a> {
 }
 
 /// Resolves symlinks in `source` the way the namespace would see them and
-/// fails if any step leaves the locked store paths in `roots`.
+/// fails if any step leaves the locked output in `roots` that holds `source`.
 fn resolve(source: &Path, roots: &[(PathBuf, PathBuf)]) -> Result<PathBuf, String> {
     use std::path::Component;
-    let (root, _) = roots
+    let (root, own) = roots
         .iter()
         .find(|(actual, _)| source.starts_with(actual))
         .ok_or("source is outside the locked store paths")?;
@@ -70,7 +70,7 @@ fn resolve(source: &Path, roots: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Strin
         match Path::new(&part).components().next() {
             Some(Component::CurDir) | None => continue,
             Some(Component::ParentDir) => {
-                if roots.iter().any(|(actual, _)| *actual == current) {
+                if current == *root {
                     return Err("symlink escapes its store path".into());
                 }
                 current.pop();
@@ -91,17 +91,15 @@ fn resolve(source: &Path, roots: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Strin
         }
         let target = fs::read_link(&next).map_err(|e| e.to_string())?;
         let rest = if target.is_absolute() {
-            let (actual, logical) = roots
-                .iter()
-                .find(|(_, logical)| target.starts_with(logical))
-                .ok_or_else(|| {
-                    format!(
-                        "symlink to {} leaves the locked store paths",
-                        target.display()
-                    )
-                })?;
-            current = actual.clone();
-            target.strip_prefix(logical).unwrap().to_owned()
+            let inside = target.strip_prefix(own).map_err(|_| {
+                format!(
+                    "symlink to {} leaves the locked output {}",
+                    target.display(),
+                    own.display()
+                )
+            })?;
+            current = root.clone();
+            inside.to_owned()
         } else {
             target
         };
@@ -172,7 +170,11 @@ pub fn command(
     for bind in sandbox.binds {
         match bind.as_str() {
             "project-ro" | "project-rw" => {
-                if sandbox.project == Path::new("/") || sandbox.home.starts_with(&sandbox.project) {
+                let home = sandbox.home.canonicalize();
+                if sandbox.project == Path::new("/")
+                    || sandbox.home.starts_with(&sandbox.project)
+                    || home.is_ok_and(|home| home.starts_with(&sandbox.project))
+                {
                     return Err(Failure::invalid(format!(
                         "{bind} must not expose / or the whole home directory"
                     )));
@@ -651,6 +653,8 @@ mod tests {
         fs::create_dir_all(b.join("lib")).unwrap();
         fs::write(b.join("lib/libx.so"), "x").unwrap();
         std::os::unix::fs::symlink("lib", a.join("lib64")).unwrap();
+        fs::write(a.join("lib/liby.so"), "y").unwrap();
+        std::os::unix::fs::symlink("/nix/store/a-out/lib/liby.so", a.join("lib/libz.so")).unwrap();
         std::os::unix::fs::symlink("/nix/store/b-out/lib/libx.so", a.join("lib/libx.so")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", a.join("lib/passwd")).unwrap();
         std::os::unix::fs::symlink("../../b/lib/libx.so", a.join("lib/up")).unwrap();
@@ -659,7 +663,17 @@ mod tests {
             (b.clone(), PathBuf::from("/nix/store/b-out")),
         ];
         assert_eq!(
-            resolve(&a.join("lib64/libx.so"), &roots).unwrap(),
+            resolve(&a.join("lib64/libz.so"), &roots).unwrap(),
+            a.join("lib/liby.so")
+        );
+        // Another locked output is still outside this mapping's own output.
+        assert!(
+            resolve(&a.join("lib64/libx.so"), &roots)
+                .unwrap_err()
+                .contains("leaves the locked output /nix/store/a-out")
+        );
+        assert_eq!(
+            resolve(&b.join("lib/libx.so"), &roots).unwrap(),
             b.join("lib/libx.so")
         );
         assert!(
@@ -692,6 +706,29 @@ mod tests {
                     .contains("whole home")
             );
         }
+    }
+
+    #[test]
+    fn project_binds_reject_a_symlinked_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("data/user");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("home-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ro = vec!["project-ro".to_owned()];
+        let mut base = sandbox(dir.path(), &[], &ro);
+        base.home = link;
+        for project in [real.clone(), dir.path().join("data")] {
+            base.project = project;
+            assert!(
+                command_error(&base, &|_| None)
+                    .message
+                    .contains("whole home")
+            );
+        }
+        base.project = real.join("project");
+        fs::create_dir_all(&base.project).unwrap();
+        assert!(command(Path::new("bwrap"), &base, &|_| None).is_ok());
     }
 
     fn sandbox_with<'a>(base: &Sandbox, binds: &'a [String]) -> Sandbox<'a> {

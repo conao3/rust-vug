@@ -77,7 +77,8 @@ let
     in
     if r.recipe == "nix-package" then
       (lib.attrByPath r.attr null base).overrideAttrs (old: {
-        inherit (r) version src;
+        inherit (r) version;
+        inherit src;
         patches = (old.patches or [ ]) ++ patches;
       })
     else
@@ -393,6 +394,7 @@ fn check_abi(lock: &Lock) -> Result<(), E> {
             root: PathBuf::from("/nix/store"),
         },
         &outputs,
+        &[],
         &fhs,
     )
     .map_err(|e| Failure::invalid(format!("ABI check failed: {e}")))
