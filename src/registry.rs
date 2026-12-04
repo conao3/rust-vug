@@ -115,7 +115,11 @@ pub fn source_url(value: &str) -> Option<Url> {
     let rfc3986 = value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b));
-    if !rfc3986 {
+    let escapes = value
+        .split('%')
+        .skip(1)
+        .all(|rest| rest.len() >= 2 && rest.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit));
+    if !rfc3986 || !escapes {
         return None;
     }
     let url = Url::parse(value).ok()?;
@@ -431,6 +435,9 @@ mod tests {
             assert!(source_url(good).is_some(), "{good}");
         }
         for bad in [
+            "https://example.com/a%",
+            "https://example.com/a%0",
+            "https://example.com/a%gg/b",
             "https://example.com/${builtins.readFile /etc/passwd}",
             "https://example.com/a${x}",
             "https://example.com/a\"+b",
