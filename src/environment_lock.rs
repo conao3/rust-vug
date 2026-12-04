@@ -328,6 +328,8 @@ pub struct Attribute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<String>,
     pub outputs: BTreeMap<String, Output>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<crate::declaration::Plugin>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -408,6 +410,7 @@ impl Lock {
             check(
                 attr.attr == package.attr
                     && attr.overlay == package.overlay
+                    && attr.plugins == package.plugins
                     && attr.outputs.keys().eq(package.outputs.iter()),
                 || format!("lock attribute does not match declaration: {id}"),
             )?;

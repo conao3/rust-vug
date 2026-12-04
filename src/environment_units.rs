@@ -564,11 +564,10 @@ const REVERSE: [&str; 6] = [
     "TriggeredBy",
 ];
 
-fn related_fields(state: &UnitState, reverse: bool) -> Value {
+fn related_fields(state: &UnitState, fields: &[&str], followed: bool) -> Value {
     // The members of a grouping unit that no job reaches (such as a worker
     // joining app.slice) are not in scope.
-    let fields = if reverse { &REVERSE[..] } else { &[][..] };
-    let activity = if reverse {
+    let activity = if followed {
         &["ActiveState", "InvocationID"][..]
     } else {
         &[][..]
@@ -714,9 +713,14 @@ fn related(
                 "{name} would start dependency {target}"
             )));
         }
-        if protected.contains(&target) {
+        // A protected unit may be reached under any of its names.
+        if let Some(alias) = std::iter::once(target.as_str())
+            .chain(std::iter::once(dependency.get("Id")))
+            .chain(dependency.get("Names").split_ascii_whitespace())
+            .find(|alias| protected.contains(*alias))
+        {
             return Err(Failure::invalid(format!(
-                "{name} is coupled to protected unit {target}"
+                "{name} is coupled to protected unit {alias}"
             )));
         }
         // Targets and slices group unrelated units, so only the jobs systemd
@@ -739,10 +743,17 @@ fn related(
                 queue.push_back((next.to_owned(), *job, false));
             }
         }
-        let reverse = !fields.is_empty();
-        let snapshot = related_fields(dependency, reverse);
+        // A group's snapshot covers only the reverse relations its job
+        // follows, so a sibling joining an active slice leaves it unchanged.
+        let followed = !fields.is_empty();
+        let reverse = REVERSE
+            .iter()
+            .copied()
+            .filter(|field| followed && (!group || fields.iter().any(|(f, _)| f == field)))
+            .collect::<Vec<_>>();
+        let snapshot = related_fields(dependency, &reverse, followed);
         match seen.get(&target) {
-            Some(old) if !reverse || old == &snapshot => (),
+            Some(old) if !followed || old == &snapshot => (),
             _ => {
                 seen.insert(target.clone(), snapshot);
             }
@@ -1137,5 +1148,43 @@ mod tests {
         for action in ["start", "stop", "restart"] {
             assert!(check_action(&graph, action, &[]).is_ok(), "{action}");
         }
+    }
+
+    #[test]
+    fn a_protected_unit_reached_through_an_alias_is_rejected() {
+        let graph = BTreeMap::from([
+            ("app.service", unit(&[("Wants", "display.service")])),
+            (
+                "display.service",
+                unit(&[
+                    ("Id", "screen.service"),
+                    ("Names", "display.service screen.service"),
+                ]),
+            ),
+        ]);
+        let error = check_action(&graph, "start", &["screen.service"]).unwrap_err();
+        assert!(error.message.contains("protected unit screen.service"));
+        assert!(check_action(&graph, "start", &[]).is_ok());
+    }
+
+    #[test]
+    fn active_slice_siblings_do_not_change_the_snapshot() {
+        let graph = |members: &'static str| {
+            BTreeMap::from([
+                ("app.service", unit(&[("Requires", "app.slice")])),
+                (
+                    "app.slice",
+                    unit(&[("ConsistsOf", members), ("RequiredBy", members)]),
+                ),
+            ])
+        };
+        let before = check_action(&graph("app.service"), "start", &[]).unwrap();
+        let after = check_action(&graph("app.service worker.service"), "start", &[]).unwrap();
+        assert_eq!(before["app.slice"], after["app.slice"]);
+        assert!(
+            before["app.slice"]["definition"]
+                .get("ConsistsOf")
+                .is_none()
+        );
     }
 }

@@ -88,6 +88,16 @@ pub struct Package {
     pub record: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<Plugin>,
+}
+
+/// A file of a declared output that the package's processes load explicitly.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+    pub output: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -318,6 +328,14 @@ impl Declaration {
                 || format!("invalid overlay reference in {id}"),
             )?;
             set(&mut package.outputs, &format!("{id} outputs"))?;
+            check(
+                package
+                    .plugins
+                    .iter()
+                    .all(|p| package.outputs.contains(&p.output) && relative(&p.path)),
+                || format!("invalid plugin in {id}"),
+            )?;
+            set(&mut package.plugins, &format!("{id} plugins"))?;
         }
         let packages = &self.packages;
         let has_output = |id: &str, output: &str| {
