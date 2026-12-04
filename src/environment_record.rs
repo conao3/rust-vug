@@ -66,7 +66,10 @@ let
     overlays = [ ];
   };
   lib = base.lib;
-  recipe = pkgs: r:
+  put = set: path: value:
+    if path == [ ] then value
+    else set // { ${builtins.head path} = put set.${builtins.head path} (builtins.tail path) value; };
+  recipe = pkgs: prev: r:
     let
       src =
         if r.source ? rev && r.source.rev != null then
@@ -76,7 +79,7 @@ let
       patches = map (p: builtins.path { inherit (p) path sha256; recursive = false; }) r.patches;
     in
     if r.recipe == "nix-package" then
-      (lib.attrByPath r.attr null base).overrideAttrs (old: {
+      (lib.getAttrFromPath r.attr prev).overrideAttrs (old: {
         inherit (r) version;
         inherit src;
         patches = (old.patches or [ ]) ++ patches;
@@ -92,9 +95,9 @@ let
         dontBuild = true;
         installPhase = "runHook preInstall; mkdir -p $out; cp -r . $out; runHook postInstall";
       };
-  pkgs = base.appendOverlays [
-    (final: _: builtins.listToAttrs (map (r: { name = builtins.head r.attr; value = recipe final r; }) (request.overlay_packages or [ ])))
-  ];
+  pkgs = base.appendOverlays (map (r: final: prev: {
+    ${builtins.head r.attr} = put prev.${builtins.head r.attr} (builtins.tail r.attr) (recipe final prev r);
+  }) (request.overlay_packages or [ ]));
   redistributable = drv: builtins.all (l: l.redistributable or l.free or true) (lib.toList (drv.meta.license or [ ]));
 in
 builtins.mapAttrs (
