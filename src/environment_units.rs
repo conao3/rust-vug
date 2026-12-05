@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vug::declaration::{Backend, RestartPolicy, unit_name};
+use vug::declaration::{Backend, RestartPolicy, timer_name, unit_name};
 
 use crate::environment::{Checked, E, Failure, Host};
 use crate::environment_files::{Leaf, Snapshot, snapshot};
@@ -27,6 +27,14 @@ pub struct ManagedUnit {
     pub credential_digest: Option<String>,
     pub policy: RestartPolicy,
     pub protected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<ManagedTimer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedTimer {
+    pub unit: String,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,11 +134,28 @@ pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, 
                 .collect()
         };
         let start = entry(&unit.executable, &unit.args);
-        let reload = unit
+        let mut reload = unit
             .reload_executable
             .as_ref()
             .map(|p| entry(p, &unit.reload_args))
             .unwrap_or_default();
+        let signal_command = unit.reload_signal.map(|signal| {
+            let vug = &checked.lock.runtime["vug"];
+            reload = vec![
+                format!("{}/{}", vug.store_path, vug.executable),
+                "internal".into(),
+                "signal".into(),
+                "--signal".into(),
+                signal.name().into(),
+                "--pid".into(),
+                "$MAINPID".into(),
+            ];
+            format!(
+                "{} internal signal --signal {} --pid $MAINPID",
+                escaped(&reload[0]),
+                signal.name()
+            )
+        });
         let credential_unit = if unit.credentials.is_empty() {
             None
         } else {
@@ -161,9 +186,15 @@ pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, 
             .unwrap();
         }
         if declaration.profile.store_backend == Backend::VugOwned {
-            bind_outputs(host, checked, vec![output], &mut config)?;
+            let mut paths = vec![output];
+            if signal_command.is_some() {
+                paths.push(&checked.lock.runtime["vug"].store_path);
+            }
+            bind_outputs(host, checked, paths, &mut config)?;
         }
-        if !reload.is_empty() {
+        if let Some(command) = signal_command {
+            writeln!(config, "ExecReload={command}").unwrap();
+        } else if !reload.is_empty() {
             writeln!(config, "ExecReload={}", exec(&reload)).unwrap();
         }
         result.insert(
@@ -179,6 +210,41 @@ pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, 
                 credential_digest,
                 policy: unit.restart_policy,
                 protected: unit.protected,
+                timer: None,
+            },
+        );
+    }
+    for (name, timer) in &declaration.timers {
+        let mut config = format!(
+            "[Timer]\nUnit={}\nPersistent={}\n",
+            timer.unit, timer.persistent
+        );
+        for (key, schedule) in [
+            ("OnCalendar", &timer.on_calendar),
+            ("OnBootSec", &timer.on_boot_sec),
+            ("OnUnitActiveSec", &timer.on_unit_active_sec),
+        ] {
+            if let Some(schedule) = schedule {
+                writeln!(config, "{key}={}", schedule.replace('%', "%%")).unwrap();
+            }
+        }
+        result.insert(
+            name.clone(),
+            ManagedUnit {
+                generation: n,
+                path: dir.join("units").join(name),
+                config,
+                start: vec![],
+                reload: vec![],
+                credentials: vec![],
+                credential_unit: None,
+                credential_digest: None,
+                policy: RestartPolicy::Restart,
+                protected: false,
+                timer: Some(ManagedTimer {
+                    unit: timer.unit.clone(),
+                    enabled: timer.enabled,
+                }),
             },
         );
     }
@@ -233,7 +299,7 @@ pub fn plan(
     desired: BTreeMap<String, ManagedUnit>,
     allow: &BTreeSet<String>,
     promote: &BTreeSet<String>,
-    rollback: bool,
+    (rollback, dotfiles_changed): (bool, bool),
 ) -> Result<Planned, E> {
     let empty = BTreeMap::new();
     let previous = manifest.map_or(&empty, |m| &m.units);
@@ -269,7 +335,7 @@ pub fn plan(
             })),
     );
     for name in allow {
-        if !unit_name(name) || !names.contains(name) {
+        if !(unit_name(name) || timer_name(name)) || !names.contains(name) {
             return Err(Failure::invalid(
                 "protected override must name a directly managed vug unit",
             ));
@@ -316,11 +382,17 @@ pub fn plan(
         } else {
             next.or(prior).unwrap().policy
         };
-        let changed = match (prior, next) {
+        let definition_changed = match (prior, next) {
             (Some(a), Some(b)) => !same_definition(a, b) || (rollback && a.path != b.path),
             (None, None) => false,
             _ => true,
         };
+        let changed = definition_changed
+            || (dotfiles_changed
+                && active
+                && policy == RestartPolicy::Reload
+                && prior.is_some()
+                && next.is_some());
         let previously_protected = prior.is_some_and(|p| p.protected)
             || manifest
                 .and_then(|m| m.declaration.units.get(name))
@@ -338,7 +410,20 @@ pub fn plan(
         let mut action = "none";
         let mut applied = next.cloned();
         if changed {
-            if matches!(policy, RestartPolicy::Manual | RestartPolicy::NextLogin) {
+            if timer_name(name) {
+                let timer = next.and_then(|unit| unit.timer.as_ref());
+                if timer.is_some_and(|t| t.enabled && guarded.contains(&t.unit)) {
+                    return Err(Failure::invalid(format!(
+                        "{name} triggers a protected service"
+                    )));
+                }
+                action = match (timer.is_some_and(|t| t.enabled), active) {
+                    (true, true) => "restart",
+                    (true, false) => "start",
+                    (false, true) => "stop",
+                    (false, false) => "definition",
+                };
+            } else if matches!(policy, RestartPolicy::Manual | RestartPolicy::NextLogin) {
                 action = "deferred";
                 applied = prior.cloned();
             } else {
@@ -350,6 +435,7 @@ pub fn plan(
                         if a.start == b.start
                             && a.credential_digest == b.credential_digest
                             && !a.reload.is_empty()
+                            && !b.reload.is_empty()
                             && state.get("CanReload") == "yes" =>
                     {
                         "reload"
@@ -360,7 +446,9 @@ pub fn plan(
                     _ => "definition",
                 };
             }
-        } else if let Some(prior) = prior
+        }
+        if !definition_changed
+            && let Some(prior) = prior
             && let Some(applied) = applied.as_mut()
         {
             applied.path = prior.path.clone();
@@ -484,7 +572,8 @@ fn names_for_credentials(
 }
 
 fn same_definition(a: &ManagedUnit, b: &ManagedUnit) -> bool {
-    a.credential_digest == b.credential_digest
+    a.timer == b.timer
+        && a.credential_digest == b.credential_digest
         && a.config
             .lines()
             .filter(|l| !l.starts_with("LoadCredential="))
@@ -649,6 +738,7 @@ fn related(
     };
     if let Some(target) = propagates
         .iter()
+        .filter(|&&field| field != "Triggers" || !timer_name(name))
         .flat_map(|f| state.get(f).split_ascii_whitespace())
         .next()
     {

@@ -25,8 +25,8 @@ follow cache redirects. A private origin is only allowed with the
 `vug-owned` backend, never through the shared daemon.
 
 `nix-daemon` uses the local daemon and its existing trust restrictions.
-It requests substitution without local builds and registers generation
-GC roots with the daemon. `vug-owned` keeps installed objects under
+It registers generation GC roots with the daemon and ordinarily obtains
+missing objects by substitution. `vug-owned` keeps installed objects under
 `${XDG_DATA_HOME:-~/.local/share}/vug/nix-store`, verifies the installed
 NARs, and gives the profile access to them at their logical Nix store paths
 when running commands. Missing on all origins is reported as
@@ -37,3 +37,33 @@ as missing (255).
 `vug store gc --profile demo` reports candidates without deleting them;
 add `--apply` to remove unreferenced private objects and old generations.
 Current, retained, deferred-unit and leased generations keep their roots.
+
+## Planned local builds
+
+`vug record lock --allow-local-build` permits a locally realised package
+derivation when an output or a reachable reference is absent from all
+permitted caches. Package attributes include `drv_path` when Nix provides
+one. Locally sourced entries get their exact NAR hash, size and references
+from the daemon and are marked `local_build = true`. The lock signature
+covers these entries, including any entries without cache signatures.
+With the flag omitted, lock generation requires cache signatures for
+every entry.
+
+`vug plan` records an acquisition by store path under `fixed.acquisition`.
+The plan ID binds these decisions.
+
+| Acquisition | Meaning |
+|---|---|
+| `local_present` | The object is in the selected store. Planning skips cache probes for it. |
+| `substitute` | A permitted cache reports matching signed metadata. |
+| `local_build` | The daemon can realise a locked derivation that covers the path. Cache metadata was absent or the lock marked the path for local build. |
+| `blocked` | The path has a per-path reason such as `cache_missing` or `unavailable_unknown`. Apply rejects blocked plans. |
+
+Apply verifies the realised store paths against the lock. Substitution
+disables build jobs. A disappeared planned substitute produces
+`CACHE_MISSING` and requires a new plan. For a planned build, apply first
+tries substitution from permitted caches. If that succeeds, the operation
+lists the path in `avoided_local_builds`. Otherwise apply asks the daemon
+to realise the locked derivation. The daemon must have access to the
+derivation and its build inputs. The private store only accepts local
+objects and substitutions.

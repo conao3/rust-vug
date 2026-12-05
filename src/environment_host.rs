@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::{fs, io};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vug::nix_cache::{
     StorePath,
     signed::{Cache, Error as CacheError, Object},
@@ -196,81 +196,298 @@ impl UnitState {
     }
 }
 
-pub fn pin_objects(
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "acquisition", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Acquisition {
+    LocalPresent,
+    Substitute,
+    LocalBuild { drv_path: String },
+    Blocked { reason: String },
+}
+
+fn present(store: &Path, path: &StorePath) -> Result<bool, E> {
+    match fs::symlink_metadata(store.join(path.basename())) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Failure::io(e)),
+    }
+}
+
+fn classify(
+    local: bool,
+    drv_path: Option<&str>,
+    probe: impl FnOnce() -> Result<(), CacheError>,
+) -> Acquisition {
+    if local {
+        return Acquisition::LocalPresent;
+    }
+    match probe() {
+        Ok(()) => Acquisition::Substitute,
+        Err(CacheError::Missing(_)) => match drv_path {
+            Some(drv_path) => Acquisition::LocalBuild {
+                drv_path: drv_path.into(),
+            },
+            None => Acquisition::Blocked {
+                reason: "cache_missing".into(),
+            },
+        },
+        Err(CacheError::Transport(_)) => Acquisition::Blocked {
+            reason: "unavailable_unknown".into(),
+        },
+        Err(CacheError::Invalid(_)) => Acquisition::Blocked {
+            reason: "invalid_cache_metadata".into(),
+        },
+    }
+}
+
+pub fn plan_acquisition(
+    host: &crate::environment::Host,
     profile: &Profile,
     lock: &Lock,
     trust: &Trust,
-    uid: u32,
     objects: &[Object],
-    store: &Path,
+) -> Result<BTreeMap<String, Acquisition>, E> {
+    let cache = Cache::default();
+    let daemon = profile.store_backend == Backend::NixDaemon;
+    let store = if daemon {
+        Path::new("/nix/store")
+    } else {
+        &host.store
+    };
+    let derivations = lock.derivations();
+    let mut result = BTreeMap::new();
+    for object in objects {
+        let path = object.path.as_str();
+        let entry = &lock.closure[path];
+        let drv_path = derivations.get(path).copied().filter(|_| daemon);
+        let acquisition = classify(present(store, &object.path)?, drv_path, || {
+            if entry.local_build && daemon {
+                return Err(CacheError::Missing(path.into()));
+            }
+            let origins = trust
+                .origins(
+                    &entry.substituter_hint,
+                    &profile.id,
+                    profile.store_backend,
+                    host.uid,
+                )
+                .map_err(CacheError::Invalid)?;
+            cache.available(object, &origins, trust.limits())
+        });
+        result.insert(path.into(), acquisition);
+    }
+    Ok(result)
+}
+
+pub fn pin_objects(
+    host: &crate::environment::Host,
+    checked: &crate::environment::Checked,
+    acquisition: &BTreeMap<String, Acquisition>,
     roots: &Path,
+    avoided_local_builds: &mut Vec<String>,
 ) -> Result<(), E> {
+    let profile = &checked.declaration.profile;
+    let trust = &checked.trust;
     let cache = Cache::default();
     let limits = trust.limits();
     let mut transfer_budget = limits.total_file_bytes;
     let urls = trust.daemon_urls(&profile.id).join(" ");
-    for (i, object) in objects.iter().enumerate() {
-        let hint = &lock.closure[object.path.as_str()].substituter_hint;
-        let origins = trust
-            .origins(hint, &profile.id, profile.store_backend, uid)
-            .map_err(Failure::invalid)?;
-        let pin = roots.join(i.to_string());
-        match profile.store_backend {
-            Backend::VugOwned => {
-                cache
-                    .realize(object, &origins, store, limits, &mut transfer_budget)
-                    .map_err(cache_error)?;
-                std::os::unix::fs::symlink(store.join(object.path.basename()), &pin)
-                    .map_err(Failure::io)?;
-            }
-            Backend::NixDaemon => {
-                if !Path::new(object.path.as_str()).exists() {
-                    cache
-                        .available(object, &origins, limits)
-                        .map_err(cache_error)?;
-                }
-                let pin = pin
-                    .to_str()
-                    .ok_or_else(|| Failure::invalid("non-UTF-8 root path"))?;
-                let result = Command::new(option_env!("VUG_NIX_STORE").unwrap_or("nix-store"))
-                    .args([
-                        "--store",
-                        "daemon",
-                        "--option",
-                        "max-jobs",
-                        "0",
-                        "--option",
-                        "builders",
-                        "",
-                        "--option",
-                        "fallback",
-                        "false",
-                        "--option",
-                        "substituters",
-                        &urls,
-                        "--realise",
-                        object.path.as_str(),
-                        "--add-root",
-                        pin,
-                    ])
-                    .env("LC_ALL", "C")
-                    .output()
-                    .map_err(Failure::io)?;
-                if !result.status.success() {
-                    cache
-                        .available(object, &origins, limits)
-                        .map_err(cache_error)?;
-                    return Err(Failure::transport(format!(
-                        "daemon did not realize {}",
+    let origins = |object: &Object| {
+        let hint = &checked.lock.closure[object.path.as_str()].substituter_hint;
+        trust
+            .origins(hint, &profile.id, profile.store_backend, host.uid)
+            .map_err(Failure::invalid)
+    };
+    let daemon = profile.store_backend == Backend::NixDaemon;
+    let store = if daemon {
+        Path::new("/nix/store")
+    } else {
+        &host.store
+    };
+    let verify_available = |object: &Object| {
+        cache
+            .available(object, &origins(object)?, limits)
+            .map_err(cache_error)
+    };
+    let verify_archive = |object: &Object| {
+        cache
+            .archive_available(object, &origins(object)?, limits)
+            .map_err(cache_error)
+    };
+    let plans_builds = acquisition
+        .values()
+        .any(|a| matches!(a, Acquisition::LocalBuild { .. }));
+    // Check all expected substitutes before a build can make a missing substitute
+    // appear locally. A cache disappearance still requires an explicit replan.
+    for object in &checked.objects {
+        if !present(store, &object.path)? {
+            match acquisition[object.path.as_str()] {
+                Acquisition::Substitute if plans_builds => verify_archive(object)?,
+                Acquisition::Substitute => verify_available(object)?,
+                Acquisition::LocalPresent => {
+                    return Err(Failure::preconditions(format!(
+                        "planned local store path disappeared: {}",
                         object.path
                     )));
                 }
-                if fs::read_link(pin).map_err(Failure::io)? != Path::new(object.path.as_str()) {
-                    return Err(Failure::io("daemon root does not refer to locked path"));
-                }
-                daemon_verify(object)?;
+                _ => (),
             }
         }
+    }
+    let mut builds = None;
+    let mut built = BTreeSet::new();
+    for (i, object) in checked.objects.iter().enumerate() {
+        let path = object.path.as_str();
+        let pin = roots.join(i.to_string());
+        if !daemon {
+            if !object.local(store).map_err(Failure::invalid)? {
+                cache
+                    .realize(
+                        object,
+                        &origins(object)?,
+                        store,
+                        limits,
+                        &mut transfer_budget,
+                    )
+                    .map_err(cache_error)?;
+            }
+            std::os::unix::fs::symlink(store.join(object.path.basename()), &pin)
+                .map_err(Failure::io)?;
+            continue;
+        }
+        let pin = pin
+            .to_str()
+            .ok_or_else(|| Failure::invalid("non-UTF-8 root path"))?;
+        let planned = &acquisition[path];
+        let local = present(store, &object.path)?;
+        let try_substitute = || {
+            verify_available(object)?;
+            daemon_realise(path, &urls, Some(pin), false)
+        };
+        if !local {
+            let avoided = acquire_missing(
+                planned,
+                try_substitute,
+                |drv_path| {
+                    if built.insert(drv_path.to_owned()) {
+                        let dir = match &builds {
+                            Some(dir) => dir,
+                            None => builds.insert(
+                                tempfile::tempdir_in(roots.parent().unwrap())
+                                    .map_err(Failure::io)?,
+                            ),
+                        };
+                        realise_derivation(
+                            drv_path,
+                            &urls,
+                            &dir.path().join(built.len().to_string()),
+                        )?;
+                    }
+                    if !present(store, &object.path)? {
+                        return Err(Failure::invalid(format!(
+                            "planned derivation did not produce {path}"
+                        )));
+                    }
+                    if !daemon_realise(path, &urls, Some(pin), false)? {
+                        return Err(Failure::transport(format!("daemon could not pin {path}")));
+                    }
+                    Ok(())
+                },
+                || verify_archive(object),
+            )?;
+            verify_pin(object, pin)?;
+            if avoided {
+                avoided_local_builds.push(path.to_owned());
+            }
+            continue;
+        }
+        if !daemon_realise(path, &urls, Some(pin), false)? {
+            return Err(Failure::transport(format!("daemon could not pin {path}")));
+        }
+        verify_pin(object, pin)?;
+    }
+    Ok(())
+}
+
+/// Returns whether substitution avoided a planned build.
+fn acquire_missing(
+    plan: &Acquisition,
+    substitute: impl FnOnce() -> Result<bool, E>,
+    build: impl FnOnce(&str) -> Result<(), E>,
+    archive: impl FnOnce() -> Result<(), E>,
+) -> Result<bool, E> {
+    match plan {
+        Acquisition::Substitute => {
+            if !substitute()? {
+                archive()?;
+                return Err(Failure::transport(
+                    "daemon could not substitute planned store path",
+                ));
+            }
+            Ok(false)
+        }
+        Acquisition::LocalBuild { drv_path } => {
+            match substitute() {
+                Ok(true) => return Ok(true),
+                Ok(false) => (),
+                Err(error) if matches!(error.code, "CACHE_MISSING" | "TRANSPORT_ERROR") => (),
+                Err(error) => return Err(error),
+            }
+            build(drv_path)?;
+            Ok(false)
+        }
+        Acquisition::LocalPresent => Err(Failure::preconditions(
+            "planned local store path disappeared",
+        )),
+        Acquisition::Blocked { .. } => Err(Failure::invalid("plan has blocked store paths")),
+    }
+}
+
+fn verify_pin(object: &Object, pin: &str) -> Result<(), E> {
+    if fs::read_link(pin).map_err(Failure::io)? != Path::new(object.path.as_str()) {
+        return Err(Failure::io("daemon root does not refer to locked path"));
+    }
+    daemon_verify(object)
+}
+
+fn daemon_realise(path: &str, urls: &str, pin: Option<&str>, build: bool) -> Result<bool, E> {
+    let mut command = Command::new(option_env!("VUG_NIX_STORE").unwrap_or("nix-store"));
+    command.args([
+        "--store",
+        "daemon",
+        "--option",
+        "max-jobs",
+        if build { "1" } else { "0" },
+        "--option",
+        "builders",
+        "",
+        "--option",
+        "fallback",
+        if build { "true" } else { "false" },
+        "--option",
+        "substituters",
+        urls,
+        "--realise",
+        path,
+    ]);
+    if let Some(pin) = pin {
+        command.args(["--add-root", pin]);
+    }
+    let result = command
+        .env("LC_ALL", "C")
+        .stdout(Stdio::null())
+        .status()
+        .map_err(Failure::io)?;
+    Ok(result.success())
+}
+
+pub fn realise_derivation(path: &str, urls: &str, root: &Path) -> Result<(), E> {
+    crate::environment_lock::derivation_path(path).map_err(Failure::invalid)?;
+    let root = root
+        .to_str()
+        .ok_or_else(|| Failure::invalid("non-UTF-8 build root path"))?;
+    if !daemon_realise(path, urls, Some(root), true)? {
+        return Err(Failure::io(format!("could not realise derivation {path}")));
     }
     Ok(())
 }
@@ -285,13 +502,13 @@ fn cache_error(error: CacheError) -> E {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PathInfo {
-    nar_hash: String,
-    nar_size: u64,
-    references: BTreeSet<String>,
+pub struct PathInfo {
+    pub nar_hash: String,
+    pub nar_size: u64,
+    pub references: BTreeSet<String>,
 }
 
-fn daemon_verify(object: &Object) -> Result<(), E> {
+pub fn daemon_path_info(path: &str) -> Result<PathInfo, E> {
     let info = command(
         nix(),
         &[
@@ -301,20 +518,25 @@ fn daemon_verify(object: &Object) -> Result<(), E> {
             "daemon",
             "path-info",
             "--json",
-            object.path.as_str(),
+            path,
         ],
     )?;
-    let info: BTreeMap<String, PathInfo> = serde_json::from_str(&info).map_err(Failure::io)?;
-    let result = info
-        .get(object.path.as_str())
+    let mut info: BTreeMap<String, PathInfo> = serde_json::from_str(&info).map_err(Failure::io)?;
+    let mut result = info
+        .remove(path)
         .ok_or_else(|| Failure::io("Nix DB has no metadata for realized path"))?;
-    let normalized = vug::nix_cache::normalize_nar_hash(&result.nar_hash).map_err(Failure::io)?;
+    result.nar_hash = vug::nix_cache::normalize_nar_hash(&result.nar_hash).map_err(Failure::io)?;
+    Ok(result)
+}
+
+fn daemon_verify(object: &Object) -> Result<(), E> {
+    let result = daemon_path_info(object.path.as_str())?;
     let refs = object
         .references
         .iter()
         .map(StorePath::as_str)
         .collect::<BTreeSet<_>>();
-    if normalized != object.nar_hash
+    if result.nar_hash != object.nar_hash
         || result.nar_size != object.nar_size
         || !refs
             .iter()
@@ -346,4 +568,89 @@ pub fn xdg(name: &str, left: &Path, fallback: &str) -> Result<PathBuf, E> {
         )));
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATH: &str = "/nix/store/11111111111111111111111111111111-fixture";
+    const DRV: &str = "/nix/store/22222222222222222222222222222222-fixture.drv";
+
+    #[test]
+    fn plans_acquisition_and_never_probes_for_a_local_object() {
+        assert_eq!(
+            classify(true, None, || panic!("a local object never probes")),
+            Acquisition::LocalPresent
+        );
+        assert_eq!(classify(false, None, || Ok(())), Acquisition::Substitute);
+        assert_eq!(
+            classify(false, Some(DRV), || Err(CacheError::Missing(PATH.into()))),
+            Acquisition::LocalBuild {
+                drv_path: DRV.into()
+            }
+        );
+        assert_eq!(
+            classify(false, None, || Err(CacheError::Missing(PATH.into()))),
+            Acquisition::Blocked {
+                reason: "cache_missing".into()
+            }
+        );
+        assert_eq!(
+            classify(false, Some(DRV), || Err(CacheError::Transport(
+                "offline".into()
+            ))),
+            Acquisition::Blocked {
+                reason: "unavailable_unknown".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_disappearing_substitute_never_authorizes_a_build() {
+        let missing = acquire_missing(
+            &Acquisition::Substitute,
+            || Err(Failure::missing(PATH.into())),
+            |_| panic!("unexpected build"),
+            || panic!("metadata already reported a 404"),
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "CACHE_MISSING");
+        let missing_archive = acquire_missing(
+            &Acquisition::Substitute,
+            || Ok(false),
+            |_| panic!("unexpected build"),
+            || Err(Failure::missing(PATH.into())),
+        )
+        .unwrap_err();
+        assert_eq!(missing_archive.code, "CACHE_MISSING");
+    }
+
+    #[test]
+    fn a_planned_build_is_attempted_only_after_substitution_fails() {
+        let plan = Acquisition::LocalBuild {
+            drv_path: DRV.into(),
+        };
+        let avoided = acquire_missing(
+            &plan,
+            || Ok(true),
+            |_| panic!("substitution avoided a build"),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert!(avoided);
+        let mut built = vec![];
+        let avoided = acquire_missing(
+            &plan,
+            || Err(Failure::missing(PATH.into())),
+            |drv| {
+                built.push(drv.to_owned());
+                Ok(())
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        assert!(!avoided);
+        assert_eq!(built, [DRV]);
+    }
 }

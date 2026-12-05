@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::OwnedFd;
@@ -286,6 +287,56 @@ fn temporary_name() -> String {
             .unwrap_or_default()
             .as_nanos()
     )
+}
+
+pub fn desktop_entry(state: &Path, entry: &vug::declaration::DesktopEntry) -> Result<Vec<u8>, E> {
+    fn value(s: &str) -> String {
+        // Preserve leading spaces as well as backslashes in desktop-entry strings.
+        s.replace('\\', "\\\\").replace(' ', "\\s")
+    }
+    fn argument(s: &str) -> String {
+        let mut quoted = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' | '`' | '$' | '\\' => quoted.push('\\'),
+                '%' => quoted.push('%'),
+                _ => (),
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted.replace('\\', "\\\\")
+    }
+    let program = state.join("current/bin").join(entry.program());
+    let program = program
+        .to_str()
+        .filter(|p| {
+            Path::new(p).is_absolute() && !p.contains('=') && !p.chars().any(char::is_control)
+        })
+        .ok_or_else(|| Failure::invalid("invalid desktop executable path"))?;
+    let exec = std::iter::once(program)
+        .chain(entry.args.iter().map(String::as_str))
+        .map(argument)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nExec={exec}\nTerminal={}\nNoDisplay={}\n",
+        value(&entry.name),
+        entry.terminal,
+        entry.no_display
+    );
+    for (key, field) in [("Icon", &entry.icon), ("Comment", &entry.comment)] {
+        if let Some(field) = field {
+            writeln!(text, "{key}={}", value(field)).unwrap();
+        }
+    }
+    if !entry.categories.is_empty() {
+        writeln!(text, "Categories={};", entry.categories.join(";")).unwrap();
+    }
+    if text.len() > vug::declaration::FILE_LIMIT {
+        return Err(Failure::invalid("desktop entry exceeds size limit"));
+    }
+    Ok(text.into_bytes())
 }
 
 pub fn private_dir(path: &Path, uid: u32, write: bool) -> Result<bool, E> {

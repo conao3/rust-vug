@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vug::fetch::{sha256_file, sha256_reader};
 use vug::nix_cache::StorePath;
@@ -71,6 +71,52 @@ pub(crate) fn run(
         }),
         status,
     ))
+}
+
+pub(crate) fn current_system() -> Result<String, Failure> {
+    Ok(read_generation(Path::new(CURRENT), Path::new(STORE))?.to_string())
+}
+
+pub(crate) fn switch_system(from: &str, to: &str) -> Result<i32, Failure> {
+    if current_system()? != from {
+        return Err(other("the running OS changed before switch"));
+    }
+    let store = Path::new(STORE);
+    let candidate = to.parse::<StorePath>().map_err(input_failure)?;
+    let switch = checked_switch(Path::new(candidate.as_str()), store)?;
+    let nix_env = Path::new(from).join("sw/bin/nix-env");
+    let sudo = if Path::new("/run/wrappers/bin/sudo")
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+    {
+        "/run/wrappers/bin/sudo"
+    } else {
+        "sudo"
+    };
+    for (program, args) in [
+        (
+            nix_env.as_path(),
+            &["--profile", "/nix/var/nix/profiles/system", "--set", to][..],
+        ),
+        (switch.as_path(), &["switch"][..]),
+    ] {
+        let result = Command::new(sudo)
+            .arg("--")
+            .arg(program)
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(other)?;
+        if !result.stdout.is_empty() {
+            use std::io::Write as _;
+            let _ = io::stderr().write_all(&result.stdout);
+        }
+        if !result.status.success() {
+            return Ok(crate::environment_host::unix_exit(result.status));
+        }
+    }
+    Ok(0)
 }
 
 fn read_generation(current: &Path, store: &Path) -> Result<StorePath, Failure> {

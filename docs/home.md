@@ -37,7 +37,8 @@ Planning and applying check that the declaration matches the local host.
 
 | Command | Effect |
 |---|---|
-| `vug home plan > plan.json` | Observe owned files and affected units; save a read-only plan. |
+| `vug plan > plan.json` or `vug home plan > plan.json` | Observe owned files and affected units; save a read-only plan. |
+| `vug switch [--file FILE] [--lock LOCK] [--allow-protected UNIT] [--dry-run]` | Plan Home, apply a changed NixOS candidate if declared, then apply Home and report both outcomes. |
 | `vug home apply --plan plan.json [--wait]` | Recheck under the operation lock, acquire and pin the closure, then apply. |
 | `vug home status --operation UUID` | Inspect the operation, outcome and recovery status. |
 | `vug home status --profile demo` | Inspect the active generation, pending operations, and deferred units. |
@@ -69,6 +70,53 @@ and slices are checked but not followed; cycles end the walk); the chain is
 recorded in the plan's preconditions and walked again just before the job. After an uncertain unit job, inspect the operation and the
 user manager before attempting recovery.
 
+## Managed files and desktop
+
+Each `dotfiles` entry requires `owner = "vug"` and one of these forms.
+
+- `source = "relative/path"` copies a regular file from below the declaration directory.
+- `format = "json"`, `"toml"`, `"yaml"`, or `"ini"` serializes `data` in key order. TOML requires a table and forbids nulls. INI accepts top-level scalars and sections of scalars. INI keys and sections cannot contain control characters or delimiters, and values must fit on one line. An INI null renders as an empty value. YAML uses YAML 1.2 flow syntax.
+- `text = "..."` writes literal UTF-8 up to 16 MiB. NUL bytes are rejected.
+
+These files are staged in the generation with mode 0644 for literal text
+or 0444 for other dotfiles. Vug links them into Home with the same
+ownership, backup and rollback checks. Every generation
+has a `bin` directory with links to executable files in the selected
+package outputs. Two outputs providing different targets for the same
+program name cause the operation to fail.
+
+Home activation points the state directory's `current` link at
+`profiles/<id>/current`. An entry in `desktop_entries` requires
+`owner = "vug"`, `name`, `package` and `executable`. Specify `executable`
+as a basename or as `bin/<app>` in the named package's `output` (default
+`out`). Optional fields are `args`, `icon`, `comment`, `categories`,
+`terminal` and `no_display`. Vug manages
+`.local/share/applications/<id>.desktop` as a mode 0644 generation file. Its
+`Exec` uses the absolute state path `current/bin/<app>` and literal
+arguments. Desktop launch requires the executable's Nix store paths to be
+visible to the desktop session.
+
+A declaration can include up to 128 single-line `warnings`. Each
+warning is limited to 4096 bytes. Plan and switch output includes them.
+
+## User units
+
+Each `timers` key is a `vug-<id>.timer`. Set `owner = "vug"`, name a
+declared service in `unit`, and supply at least one of `on_calendar`,
+`on_boot_sec`, or `on_unit_active_sec`. `persistent` defaults to false
+and `enabled` defaults to true. Enabled timers are linked into
+`timers.target.wants`. After daemon reload, vug issues jobs per timer as
+its managed definition or enabled state changes. Timer and service links
+have the same ownership and protection checks.
+
+A service with `restart_policy = "reload"` requires either
+`reload_executable` with optional `reload_args`, or `reload_signal`
+(`HUP`, `USR1`, or `USR2`). Vug reloads active services with this policy
+when their definition or a managed dotfile changes and waits for the
+systemd reload job.
+For signal reloads, the locked vug executable sends the signal directly
+to systemd's main PID. Completion of the job confirms signal delivery.
+
 For a unit with `restart_policy = "next-login"`, the active definition stays
 in place until a new login for the profile UID. The generated user service
 listens to logind, ignores sessions already present when the change was
@@ -89,12 +137,14 @@ values via systemd `LoadCredential` from the private runtime directory.
 The client consumes signed locks; it does not generate them. Management CI
 writes the lock with `vug record lock [--file vug.star] [--lock vug.lock]
 --signing-key KEY --runtime vug=STORE_PATH:bin/vug [--trust trust.toml]
+[--allow-local-build]
 [--host HOST --user USER]`. It evaluates the declaration, resolves each
 package output with `nix eval` against the pinned nixpkgs revision and
 configuration (import-from-derivation disabled, nothing built), and fetches
 the closure's narinfo from the substituters `trust.toml` permits for the
-profile. Every closure entry must verify against a trusted key and be
-reachable from the outputs and fixed runtimes. `KEY` is a Nix secret key
+profile. Every closure entry must be reachable from the outputs and fixed runtimes.
+Cache entries must have a trusted NAR signature. See [planned local builds](cache.md)
+for the optional local fallback. `KEY` is a Nix secret key
 file (`NAME:BASE64`) private to the user; its public half must be listed
 under `lock_keys`. The lock is serialized, signed over
 `vug.lock/v1\n<lock_digest>`, revalidated, and only then renamed over the
@@ -110,7 +160,7 @@ must match the nixpkgs revision. The [package recipe](record.md#package-metadata
 is applied at its full nixpkgs attribute path so dependent packages evaluated
 from the overlaid set use it. Its outputs are resolved from the same caches.
 
-Before writing, the closure is substituted into the CI store (no builds) and
+Before writing, the closure is realised in the CI store and
 every ELF file under `bin/` and `libexec/` of each locked output is checked as
 one process: following `PT_INTERP`, `DT_NEEDED` and `RPATH`/`RUNPATH`, each
 SONAME must come from a single store path. A `DT_RUNPATH` tag, even an empty

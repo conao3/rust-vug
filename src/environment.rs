@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vug::declaration::{Backend, Declaration, Kind, RestartPolicy, overlaps};
+use vug::declaration::{Backend, Declaration, DesktopEntry, Kind, RestartPolicy, overlaps};
 use vug::nix_cache::signed::Object;
 use vug::starlark::{Context, digest, identifier, read_beneath, sha256};
 
 use crate::environment_files::{self as files, Leaf, Snapshot};
-use crate::environment_host as host;
+use crate::environment_host::{self as host, Acquisition};
 use crate::environment_lock::{Lock, Trust, read_file};
 use crate::environment_login::{self as login, Pending, Session};
 use crate::environment_units::{self as units, ManagedUnit, UnitPlan};
@@ -263,6 +263,7 @@ pub struct Checked {
     inputs: Inputs,
     hashes: BTreeMap<PathBuf, String>,
     pub data: BTreeMap<String, Vec<u8>>,
+    pub file_data: BTreeMap<String, Vec<u8>>,
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf, E> {
@@ -330,7 +331,7 @@ impl Checked {
         for input in declaration
             .dotfiles
             .values()
-            .map(|f| &f.source)
+            .filter_map(|f| f.source.as_ref())
             .chain(declaration.secrets.values().map(|s| &s.sops_file))
         {
             if data.contains_key(input) {
@@ -345,6 +346,25 @@ impl Checked {
             hashes.insert(root.join(input), sha256(&bytes));
             data.insert(input.clone(), bytes);
         }
+        let mut file_data = BTreeMap::new();
+        for (path, file) in &declaration.dotfiles {
+            let bytes = match file.generated().map_err(Failure::invalid)? {
+                Some(generated) => generated,
+                None => data[file.source.as_ref().unwrap()].clone(),
+            };
+            file_data.insert(path.clone(), bytes);
+        }
+        for (id, entry) in &declaration.desktop_entries {
+            file_data.insert(
+                DesktopEntry::path(id),
+                files::desktop_entry(&host.state, entry)?,
+            );
+        }
+        if file_data.values().map(Vec::len).sum::<usize>() > 64 * 1024 * 1024 {
+            return Err(Failure::invalid(
+                "managed file data exceeds total size limit",
+            ));
+        }
         Ok(Self {
             declaration,
             lock,
@@ -357,6 +377,7 @@ impl Checked {
             },
             hashes,
             data,
+            file_data,
         })
     }
 }
@@ -372,6 +393,8 @@ pub struct Plan {
     pub fixed: Fixed,
     estimates: Value,
     os_observation: Value,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,6 +412,10 @@ pub struct Fixed {
     outputs: Vec<Output>,
     pub files: Vec<FilePlan>,
     pub units: Vec<UnitPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_current: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acquisition: BTreeMap<String, Acquisition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<Session>,
     preconditions_scope: Scope,
@@ -445,14 +472,40 @@ pub struct Manifest {
 }
 
 impl Plan {
+    pub fn stable_target(&self) -> Leaf {
+        Leaf::Symlink(Path::new("profiles").join(self.id()).join("current"))
+    }
+
     pub fn id(&self) -> &str {
         &self.fixed.profile.id
     }
+    pub fn ensure_ready(&self) -> Result<(), E> {
+        let blocked = self
+            .fixed
+            .acquisition
+            .iter()
+            .filter_map(|(path, a)| match a {
+                Acquisition::Blocked { reason } => Some((path, reason)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        if !blocked.is_empty() {
+            let mut failure = Failure::invalid("plan has blocked store paths");
+            failure.detail = json!({"blocked": blocked});
+            return Err(failure);
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self, E> {
         let plan: Self = read_json(path)?;
         if plan.schema_version != 1
-            || plan.state != "ready"
-            || plan.code.is_some()
+            || match plan.ensure_ready() {
+                Ok(()) => plan.state != "ready" || plan.code.is_some(),
+                Err(_) => {
+                    plan.state != "blocked" || plan.code.as_deref() != Some("ACQUISITION_BLOCKED")
+                }
+            }
             || plan.fixed.to_generation == 0
             || (plan.fixed.login.is_some()
                 && (!plan.fixed.forward || !plan.fixed.allow_protected.is_empty()))
@@ -477,6 +530,7 @@ impl Plan {
     }
     pub fn reload(&self, host: &Host, reserved: bool) -> Result<(Self, Checked, Manifest), E> {
         self.check_host(host)?;
+        self.ensure_ready()?;
         let checked = Checked::load(
             host,
             &self.fixed.inputs.declaration,
@@ -493,6 +547,7 @@ impl Plan {
             self.fixed.allow_protected.clone(),
             reserved.then_some(self.fixed.to_generation),
             self.fixed.login.as_ref(),
+            Some(&self.fixed.acquisition),
         )?;
         if current.plan_id != self.plan_id || current.fixed != self.fixed {
             return Err(Failure::preconditions(
@@ -516,7 +571,41 @@ pub fn plan(
     if len != allow.len() {
         return Err(Failure::invalid("duplicate protected-unit override"));
     }
-    Ok(make_plan(host, &checked, rollback, allow, None, None)?.0)
+    Ok(make_plan(host, &checked, rollback, allow, None, None, None)?.0)
+}
+
+pub fn switch_plan(
+    host: &Host,
+    path: &Path,
+    lock: Option<&Path>,
+    allow: &[String],
+) -> Result<(Plan, Option<vug::declaration::Os>, BTreeSet<String>), E> {
+    let checked = Checked::load(host, path, lock)?;
+    let profile = &checked.declaration.profile.id;
+    let current = host
+        .current(profile)?
+        .map(|n| manifest(host, profile, n))
+        .transpose()?;
+    let distinct = allow.iter().collect::<BTreeSet<_>>();
+    if distinct.len() != allow.len() {
+        return Err(Failure::invalid("duplicate protected-unit override"));
+    }
+    let home_allow = allow
+        .iter()
+        .filter(|name| {
+            checked.declaration.units.contains_key(*name)
+                || checked.declaration.timers.contains_key(*name)
+                || current
+                    .as_ref()
+                    .is_some_and(|m| m.units.contains_key(*name))
+        })
+        .cloned()
+        .collect();
+    let (plan, _) = make_plan(host, &checked, None, home_allow, None, None, None)?;
+    let os = checked.declaration.os;
+    let mut guarded: BTreeSet<_> = checked.trust.protected_units.into_iter().collect();
+    guarded.insert("tmux-server.service".into());
+    Ok((plan, os, guarded))
 }
 
 pub fn login_plan(host: &Host, pending: &Pending, session: &Session) -> Result<Plan, E> {
@@ -525,7 +614,16 @@ pub fn login_plan(host: &Host, pending: &Pending, session: &Session) -> Result<P
         &pending.inputs.declaration,
         Some(&pending.inputs.lock),
     )?;
-    Ok(make_plan(host, &checked, None, BTreeSet::new(), None, Some(session))?.0)
+    Ok(make_plan(
+        host,
+        &checked,
+        None,
+        BTreeSet::new(),
+        None,
+        Some(session),
+        None,
+    )?
+    .0)
 }
 
 fn make_plan(
@@ -535,6 +633,7 @@ fn make_plan(
     allow: BTreeSet<String>,
     reservation: Option<u64>,
     session: Option<&Session>,
+    acquisition: Option<&BTreeMap<String, Acquisition>>,
 ) -> Result<(Plan, Manifest), E> {
     let profile = &checked.declaration.profile;
     let id = &profile.id;
@@ -549,22 +648,20 @@ fn make_plan(
     }
     let generating = rollback.is_none();
     let dir = host.generation(id, to)?;
-    let (mut target, mut built) = if generating {
+    let (mut target, mut built, objects) = if generating {
         (
             Manifest {
                 declaration: checked.declaration.clone(),
                 lock: checked.lock.clone(),
                 files: checked
-                    .declaration
-                    .dotfiles
+                    .file_data
                     .keys()
                     .map(|k| (k.clone(), dir.join("files").join(k)))
                     .collect(),
                 file_hashes: checked
-                    .declaration
-                    .dotfiles
+                    .file_data
                     .iter()
-                    .map(|(k, f)| (k.clone(), sha256(&checked.data[&f.source])))
+                    .map(|(k, f)| (k.clone(), sha256(f)))
                     .collect(),
                 secret_hashes: checked
                     .declaration
@@ -577,6 +674,7 @@ fn make_plan(
                 pending_login: None,
             },
             units::build(host, checked, to)?,
+            checked.objects.clone(),
         )
     } else {
         let target = manifest(host, id, to)?;
@@ -590,11 +688,11 @@ fn make_plan(
             ));
         }
         let mut locked = target.lock.clone();
-        locked
+        let objects = locked
             .validate(&target.declaration, &checked.trust)
             .map_err(Failure::invalid)?;
         let built = target.units.clone();
-        (target, built)
+        (target, built, objects)
     };
     let watcher = login::watcher_name(id);
     let mut promote = BTreeSet::new();
@@ -635,6 +733,41 @@ fn make_plan(
     {
         built.insert(watcher.clone(), login::watcher(host, checked, to)?);
     }
+    let stable_current = if profile.kind == Kind::Home {
+        let before = if files::private_dir(&host.state, host.uid, false)? {
+            files::snapshot(&host.state, "current")?
+        } else {
+            Snapshot {
+                parents: vec![],
+                missing_parents: 0,
+                leaf: Leaf::Missing,
+                backup: false,
+            }
+        };
+        let owned = match &before.leaf {
+            Leaf::Missing => true,
+            Leaf::Symlink(link) => {
+                let profile = link
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|id| id.to_str());
+                profile.is_some_and(|id| {
+                    identifier(id) && *link == Path::new("profiles").join(id).join("current")
+                })
+            }
+            _ => false,
+        };
+        if before.backup || !owned {
+            return Err(Failure::collision("current", "unmanaged"));
+        }
+        Some(Snapshot {
+            parents: vec![],
+            missing_parents: 0,
+            ..before
+        })
+    } else {
+        None
+    };
     let mut file_plans = vec![];
     let old_files = old.as_ref().map(|m| &m.files);
     let keys = old_files
@@ -689,6 +822,15 @@ fn make_plan(
             action: action.into(),
         });
     }
+    let dotfiles_changed = old.as_ref().is_some_and(|previous| {
+        let keys = previous
+            .declaration
+            .dotfiles
+            .keys()
+            .chain(target.declaration.dotfiles.keys());
+        keys.into_iter()
+            .any(|path| previous.file_hashes.get(path) != target.file_hashes.get(path))
+    });
     let (unit_plans, active, seen) = units::plan(
         host,
         &checked.trust,
@@ -696,7 +838,7 @@ fn make_plan(
         built,
         &allow,
         &promote,
-        !generating,
+        (!generating, dotfiles_changed),
     )?;
     target.units = active;
     if generating && session.is_none() {
@@ -718,25 +860,35 @@ fn make_plan(
             });
         }
     }
-    if old.as_ref().is_some_and(|m| m.units.contains_key(&watcher))
-        || target.units.contains_key(&watcher)
+    let empty = BTreeMap::new();
+    let old_units = old.as_ref().map_or(&empty, |m| &m.units);
+    for name in old_units
+        .keys()
+        .chain(target.units.keys())
+        .collect::<BTreeSet<_>>()
     {
-        let path = login::want_path(id);
-        let present = Leaf::Symlink(PathBuf::from("..").join(&watcher));
-        let before = files::snapshot(&host.home, &path)?;
-        let expected = if old.as_ref().is_some_and(|m| m.units.contains_key(&watcher)) {
-            present.clone()
+        let path = if *name == watcher {
+            login::want_path(id)
+        } else if vug::declaration::timer_name(name) {
+            units::unit_path(&format!("timers.target.wants/{name}"))
         } else {
-            Leaf::Missing
+            continue;
         };
-        if before.backup || before.leaf != expected {
+        let leaf = |managed: &BTreeMap<String, ManagedUnit>| {
+            if managed
+                .get(name)
+                .is_some_and(|u| u.timer.as_ref().is_none_or(|t| t.enabled))
+            {
+                Leaf::Symlink(PathBuf::from("..").join(name))
+            } else {
+                Leaf::Missing
+            }
+        };
+        let before = files::snapshot(&host.home, &path)?;
+        if before.backup || before.leaf != leaf(old_units) {
             return Err(Failure::collision(&path, before.leaf.owner(None)));
         }
-        let after = if target.units.contains_key(&watcher) {
-            present
-        } else {
-            Leaf::Missing
-        };
+        let after = leaf(&target.units);
         file_plans.push(FilePlan {
             path,
             owner: "vug".into(),
@@ -774,6 +926,29 @@ fn make_plan(
         "files": file_plans, "units": seen,
     }))
     .map_err(Failure::invalid)?;
+    let acquisition = if let Some(saved) = acquisition {
+        let derivations = target.lock.derivations();
+        if !saved.keys().eq(target.lock.closure.keys())
+            || saved.iter().any(|(path, value)| match value {
+                Acquisition::LocalBuild { drv_path } => {
+                    profile.store_backend != Backend::NixDaemon
+                        || derivations.get(path.as_str()).copied() != Some(drv_path.as_str())
+                }
+                Acquisition::Blocked { .. } => true,
+                _ => false,
+            })
+        {
+            return Err(Failure::preconditions(
+                "saved acquisition does not match the locked closure",
+            ));
+        }
+        saved.clone()
+    } else {
+        host::plan_acquisition(host, profile, &target.lock, &checked.trust, &objects)?
+    };
+    let blocked = acquisition
+        .values()
+        .any(|a| matches!(a, Acquisition::Blocked { .. }));
     let fixed = Fixed {
         profile: ProfileIdentity {
             host: host.ctx.host.clone(),
@@ -793,21 +968,17 @@ fn make_plan(
         outputs,
         files: file_plans,
         units: unit_plans,
+        stable_current,
+        acquisition,
         login: session.cloned(),
         preconditions_scope: scope,
         preconditions,
     };
     let plan_id = digest(&fixed).map_err(Failure::invalid)?;
-    let store = if profile.store_backend == Backend::NixDaemon {
-        Path::new("/nix/store")
-    } else {
-        &host.store
-    };
-    let missing = target
-        .lock
-        .closure
-        .keys()
-        .filter(|p| !store.join(Path::new(p).file_name().unwrap()).exists())
+    let missing = fixed
+        .acquisition
+        .values()
+        .filter(|a| !matches!(a, Acquisition::LocalPresent))
         .count();
     let estimates = json!({"observed_at": host::utc(), "substituters": checked.trust.substituters.keys().collect::<Vec<_>>(),
         "compressed_bytes": null, "missing_paths": missing,
@@ -816,12 +987,13 @@ fn make_plan(
         Plan {
             schema_version: 1,
             kind: if generating { "apply" } else { "rollback" }.into(),
-            state: "ready".into(),
-            code: None,
+            state: if blocked { "blocked" } else { "ready" }.into(),
+            code: blocked.then(|| "ACQUISITION_BLOCKED".into()),
             plan_id,
             fixed,
             estimates,
             os_observation: Value::Null,
+            warnings: target.declaration.warnings.clone(),
         },
         target,
     ))
@@ -1000,11 +1172,32 @@ pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
     if !files::private_dir(&path, host.uid, false)? {
         return Err(Failure::invalid("generation not found"));
     }
-    let manifest: Manifest = read_json(&path.join("manifest.json"))?;
+    // Generated text and structured data can expand when escaped into JSON.
+    let contents =
+        read_file(&path.join("manifest.json"), 192 * 1024 * 1024).map_err(Failure::invalid)?;
+    let manifest: Manifest = serde_json::from_str(&contents).map_err(Failure::invalid)?;
+    let expected_files = manifest
+        .declaration
+        .dotfiles
+        .keys()
+        .cloned()
+        .chain(
+            manifest
+                .declaration
+                .desktop_entries
+                .keys()
+                .map(|id| DesktopEntry::path(id)),
+        )
+        .collect::<BTreeSet<_>>();
     for (name, file) in &manifest.files {
         let entry = Path::new("files").join(name);
         if *file != path.join(&entry)
-            || !manifest.declaration.dotfiles.contains_key(name)
+            || !expected_files.contains(name)
+            || fs::symlink_metadata(file)
+                .map_err(Failure::preconditions)?
+                .mode()
+                & 0o111
+                != 0
             || manifest.file_hashes.get(name)
                 != Some(&sha256(
                     &read_beneath(&path, &entry, 16 * 1024 * 1024)
@@ -1016,10 +1209,7 @@ pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
             )));
         }
     }
-    if !manifest
-        .files
-        .keys()
-        .eq(manifest.declaration.dotfiles.keys())
+    if !manifest.files.keys().eq(expected_files.iter())
         || !manifest.files.keys().eq(manifest.file_hashes.keys())
     {
         return Err(Failure::preconditions("generation file index changed"));
@@ -1046,7 +1236,9 @@ pub fn manifest(host: &Host, id: &str, n: u64) -> Result<Manifest, E> {
     for (name, unit) in &manifest.units {
         let dir = host.generation(id, unit.generation)?;
         let entry = Path::new("units").join(name);
-        if !(vug::declaration::unit_name(name) || *name == login::watcher_name(id))
+        if !(vug::declaration::unit_name(name)
+            || vug::declaration::timer_name(name)
+            || *name == login::watcher_name(id))
             || unit.path != dir.join(&entry)
             || read_beneath(&dir, &entry, 16 * 1024 * 1024).map_err(Failure::preconditions)?
                 != unit.config.as_bytes()
@@ -1113,6 +1305,10 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, E> {
 
 pub fn save(path: &Path, data: &[u8]) -> Result<(), E> {
     save_mode(path, data, 0o600)
+}
+
+pub fn save_dotfile(path: &Path, data: &[u8], writable: bool) -> Result<(), E> {
+    save_mode(path, data, if writable { 0o644 } else { 0o444 })
 }
 
 pub fn save_read_only(path: &Path, data: &[u8]) -> Result<(), E> {

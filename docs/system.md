@@ -1,4 +1,19 @@
-# NixOS observation
+# NixOS observation and switching
+
+`vug switch` plans Home first and reads the optional `os` declaration.
+Set `os.candidate` to an already built NixOS toplevel. An omitted
+candidate or one matching `/run/current-system` leaves OS status
+`unchanged` and requires no sudo calls. For a different candidate, vug
+observes changed units and refuses protected changes unless each affected
+unit is named with `--allow-protected UNIT`.
+
+`vug switch --dry-run` reports the Home plan, OS observation and warnings
+without applying changes. For a real switch, vug sets the NixOS system
+profile and runs the candidate's `switch-to-configuration switch` through
+sudo. An OS failure skips Home and returns 255. After an OS success, the
+detached Home operation records the OS outcome alongside its own result.
+Use `vug home status --operation ID` to inspect both if Home fails.
+The optional `os.postprocess` is included in the observation.
 
 ## NixOS candidate observation
 

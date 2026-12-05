@@ -51,6 +51,9 @@ pub struct LockArgs {
     /// Overlay registry checkout as ID=DIR (repeatable; one per declared overlay).
     #[arg(long = "registry", value_name = "ID=DIR")]
     registry: Vec<String>,
+    /// Build a package locally when its output or a closure reference is missing from all trusted caches.
+    #[arg(long)]
+    allow_local_build: bool,
 }
 
 pub type Outputs = BTreeMap<String, BTreeMap<String, String>>;
@@ -138,7 +141,7 @@ builtins.mapAttrs (
   if drv == null || !evaluated.success then
     { ok = false; }
   else
-    { ok = true; outputs = evaluated.value; redistributable = redistributable drv; }
+    { ok = true; outputs = evaluated.value; drvPath = drv.drvPath or null; redistributable = redistributable drv; }
 ) request.packages
 "#;
 
@@ -170,7 +173,7 @@ pub fn lock_command(args: &LockArgs) -> Output {
     let (key_name, key) = signing_key(&args.signing_key, uid)?;
     let runtime = parse_runtime(&args.runtime)?;
     let overlay_packages = overlay_packages(&declaration, &args.registry)?;
-    let (outputs, denied) = evaluate_outputs(&declaration, &overlay_packages)?;
+    let evaluated = evaluate_outputs(&declaration, &overlay_packages)?;
     let origins = trust
         .candidates(
             &declaration.profile.id,
@@ -180,17 +183,43 @@ pub fn lock_command(args: &LockArgs) -> Output {
         .map_err(Failure::invalid)?;
     let cache = signed::Cache::default();
     let limits = trust.limits();
+    let urls = trust.daemon_urls(&declaration.profile.id).join(" ");
+    let mut build_roots = BTreeSet::new();
+    let mut build_dir = None;
     let (text, lock) = generate(
         &declaration,
         &trust,
-        (&outputs, &denied),
+        &evaluated,
         runtime,
         (&key_name, &key),
-        &origins
-            .iter()
-            .map(|(url, origin)| (url.clone(), origin.keys().to_vec()))
-            .collect::<Vec<_>>(),
-        |index, path| cache.narinfo(&origins[index].1, path, limits),
+        (
+            &origins
+                .iter()
+                .map(|(url, origin)| (url.clone(), origin.keys().to_vec()))
+                .collect::<Vec<_>>(),
+            |index, path| cache.narinfo(&origins[index].1, path, limits),
+        ),
+        |path, drv_path| {
+            if !args.allow_local_build {
+                return Ok(None);
+            }
+            if std::fs::symlink_metadata(path.as_str()).is_err()
+                && build_roots.insert(drv_path.to_owned())
+            {
+                let dir = match &build_dir {
+                    Some(dir) => dir,
+                    None => build_dir.insert(
+                        tempfile::tempdir_in(lock_path.parent().unwrap()).map_err(Failure::io)?,
+                    ),
+                };
+                host::realise_derivation(
+                    drv_path,
+                    &urls,
+                    &dir.path().join(build_roots.len().to_string()),
+                )?;
+            }
+            host::daemon_path_info(path.as_str()).map(Some)
+        },
     )?;
     realise(&lock, &trust, &declaration.profile.id)?;
     check_abi(
@@ -459,19 +488,29 @@ pub fn request(declaration: &Declaration, overlay_packages: &[Value]) -> Value {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Evaluated {
     ok: bool,
     #[serde(default)]
     outputs: BTreeMap<String, String>,
     #[serde(default)]
     redistributable: bool,
+    #[serde(default)]
+    drv_path: Option<String>,
+}
+
+#[derive(Default)]
+struct Evaluation {
+    outputs: Outputs,
+    denied: BTreeSet<String>,
+    derivations: BTreeMap<String, String>,
 }
 
 /// Output paths per package and the packages whose licenses deny redistribution.
 fn evaluate_outputs(
     declaration: &Declaration,
     overlay_packages: &[Value],
-) -> Result<(Outputs, BTreeSet<String>), E> {
+) -> Result<Evaluation, E> {
     if declaration.packages.is_empty() {
         return Ok(Default::default());
     }
@@ -509,38 +548,46 @@ fn evaluate_outputs(
     }
     let evaluated: BTreeMap<String, Evaluated> = serde_json::from_slice(&output.stdout)
         .map_err(|e| Failure::invalid(format!("invalid nix eval result: {e}")))?;
-    let mut outputs = Outputs::new();
-    let mut denied = BTreeSet::new();
-    for (id, result) in evaluated {
-        if !result.ok {
+    let mut result = Evaluation::default();
+    for (id, package) in evaluated {
+        if !package.ok {
             return Err(Failure::unresolved("evaluation_refused", &id));
         }
-        if !result.redistributable {
-            denied.insert(id.clone());
+        if !package.redistributable {
+            result.denied.insert(id.clone());
         }
-        outputs.insert(id, result.outputs);
+        if let Some(drv_path) = package.drv_path {
+            crate::environment_lock::derivation_path(&drv_path).map_err(Failure::invalid)?;
+            result.derivations.insert(id.clone(), drv_path);
+        }
+        result.outputs.insert(id, package.outputs);
     }
-    Ok((outputs, denied))
+    Ok(result)
 }
 
 type Keys = Vec<(String, ed25519_dalek::VerifyingKey)>;
 
 /// Build, sign and re-validate the lock for `declaration`. `fetch(i, path)`
 /// returns the narinfo text of `path` from the `i`th origin, if it has one.
-pub fn generate(
+fn generate(
     declaration: &Declaration,
     trust: &Trust,
-    (outputs, denied): (&Outputs, &BTreeSet<String>),
+    evaluated: &Evaluation,
     runtime: BTreeMap<String, Tool>,
     (key_name, key): (&str, &SigningKey),
-    origins: &[(String, Keys)],
-    fetch: impl Fn(usize, &StorePath) -> Result<Option<String>, Error>,
+    (origins, fetch): (
+        &[(String, Keys)],
+        impl Fn(usize, &StorePath) -> Result<Option<String>, Error>,
+    ),
+    mut local: impl FnMut(&StorePath, &str) -> Result<Option<host::PathInfo>, E>,
 ) -> Result<(String, Lock), E> {
     let mut attributes = BTreeMap::new();
     let mut roots = BTreeSet::new();
     let mut owners = BTreeMap::new();
+    let mut derivations = BTreeMap::new();
     for (id, package) in &declaration.packages {
-        let resolved = outputs
+        let resolved = evaluated
+            .outputs
             .get(id)
             .filter(|o| o.keys().eq(package.outputs.iter()))
             .ok_or_else(|| Failure::invalid(format!("evaluation lacks outputs of {id}")))?;
@@ -548,6 +595,9 @@ pub fn generate(
         for (output, path) in resolved {
             roots.insert(store_path(path).map_err(Failure::invalid)?);
             owners.insert(path.clone(), id.as_str());
+            if let Some(drv_path) = evaluated.derivations.get(id) {
+                derivations.entry(path.clone()).or_insert(drv_path.as_str());
+            }
             locked.insert(
                 output.clone(),
                 crate::environment_lock::Output {
@@ -561,46 +611,42 @@ pub fn generate(
                 attr: package.attr.clone(),
                 overlay: package.overlay.clone(),
                 outputs: locked,
+                drv_path: evaluated.derivations.get(id).cloned(),
                 plugins: package.plugins.clone(),
             },
         );
     }
-    for tool in runtime.values() {
-        roots.insert(store_path(&tool.store_path).map_err(Failure::invalid)?);
-    }
     let limits = trust.limits();
     let mut closure = BTreeMap::new();
-    let mut pending: Vec<StorePath> = roots.into_iter().rev().collect();
-    while let Some(path) = pending.pop() {
+    let mut pending: Vec<_> = runtime
+        .values()
+        .map(|tool| {
+            store_path(&tool.store_path)
+                .map(|path| (path, None))
+                .map_err(Failure::invalid)
+        })
+        .collect::<Result<_, _>>()?;
+    // Walk package roots with a derivation before standalone runtime roots.
+    let mut package_roots = roots
+        .into_iter()
+        .rev()
+        .map(|path| {
+            let drv_path = derivations.get(path.as_str()).copied();
+            (path, drv_path)
+        })
+        .collect::<Vec<_>>();
+    package_roots.sort_by_key(|(_, drv_path)| drv_path.is_some());
+    pending.extend(package_roots);
+    while let Some((path, inherited_drv)) = pending.pop() {
         if closure.contains_key(path.as_str()) {
             continue;
         }
         if closure.len() >= limits.paths {
             return Err(Failure::invalid("closure exceeds path limit"));
         }
-        let (url, described) = resolve(&path, origins, &fetch).map_err(|error| {
-            if error.code != "CACHE_MISSING" {
-                return error;
-            }
-            match owners.get(path.as_str()) {
-                Some(id) if denied.contains(*id) => {
-                    Failure::unresolved("redistribution_denied", id)
-                }
-                Some(id) => Failure::unresolved("not_built", id),
-                None => Failure::unresolved("cache_missing", path.as_str()),
-            }
-        })?;
-        pending.extend(
-            described
-                .object
-                .references
-                .iter()
-                .filter(|r| !closure.contains_key(r.as_str()))
-                .cloned(),
-        );
-        closure.insert(
-            path.to_string(),
-            ClosureEntry {
+        let drv_path = derivations.get(path.as_str()).copied().or(inherited_drv);
+        let entry = match resolve(&path, origins, &fetch) {
+            Ok((url, described)) => ClosureEntry {
                 nar_hash: described.object.nar_hash,
                 nar_size: described.object.nar_size,
                 references: described
@@ -612,8 +658,38 @@ pub fn generate(
                 substituter_hint: url,
                 verified_key_name: described.key_name,
                 nar_signature: described.signature,
+                local_build: false,
             },
-        );
+            Err(error) if error.code == "CACHE_MISSING" => {
+                let metadata = drv_path
+                    .map(|drv| local(&path, drv))
+                    .transpose()?
+                    .flatten()
+                    .ok_or_else(|| match owners.get(path.as_str()) {
+                        Some(id) if evaluated.denied.contains(*id) => {
+                            Failure::unresolved("redistribution_denied", id)
+                        }
+                        Some(id) => Failure::unresolved("not_built", id),
+                        None => Failure::unresolved("cache_missing", path.as_str()),
+                    })?;
+                ClosureEntry {
+                    nar_hash: metadata.nar_hash,
+                    nar_size: metadata.nar_size,
+                    references: metadata.references.into_iter().collect(),
+                    substituter_hint: String::new(),
+                    verified_key_name: String::new(),
+                    nar_signature: String::new(),
+                    local_build: true,
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        for reference in entry.references.iter().rev() {
+            if reference != path.as_str() && !closure.contains_key(reference) {
+                pending.push((store_path(reference).map_err(Failure::invalid)?, drv_path));
+            }
+        }
+        closure.insert(path.to_string(), entry);
     }
     let fhs_profiles = declaration
         .fhs_profiles
@@ -804,11 +880,14 @@ mod tests {
         generate(
             &declaration,
             &trust,
-            (&outputs, denied),
+            &Evaluation {
+                outputs,
+                denied: denied.clone(),
+                ..Evaluation::default()
+            },
             runtime,
             ("fixture-lock", &key()),
-            &origins,
-            |_, path| {
+            (&origins, |_, path| {
                 Ok(match path.as_str() {
                     p if Some(p) == skip => None,
                     A => Some(narinfo(A, &[A, B], signer)),
@@ -816,7 +895,8 @@ mod tests {
                     VUG => Some(narinfo(VUG, &[A], signer)),
                     _ => None,
                 })
-            },
+            }),
+            |_, _| Ok(None),
         )
     }
 
@@ -853,6 +933,54 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_reference_can_be_recorded_from_the_locked_derivation() {
+        const DRV: &str = "/nix/store/44444444444444444444444444444444-fixture.drv";
+        let dir = tempfile::tempdir().unwrap();
+        let trust = trust(dir.path());
+        let declaration = declaration();
+        let evaluated = Evaluation {
+            outputs: Outputs::from([("glibc".into(), BTreeMap::from([("out".into(), A.into())]))]),
+            derivations: BTreeMap::from([("glibc".into(), DRV.into())]),
+            ..Evaluation::default()
+        };
+        let origins = vec![(
+            "https://fixture.invalid".to_owned(),
+            vec![("fixture-cache".to_owned(), key().verifying_key())],
+        )];
+        let mut built = vec![];
+        let (text, mut lock) = generate(
+            &declaration,
+            &trust,
+            &evaluated,
+            parse_runtime(&[format!("vug={VUG}:bin/vug")]).unwrap(),
+            ("fixture-lock", &key()),
+            (&origins, |_, path| {
+                Ok(match path.as_str() {
+                    A => Some(narinfo(A, &[B], &key())),
+                    VUG => Some(narinfo(VUG, &[], &key())),
+                    _ => None,
+                })
+            }),
+            |path, drv| {
+                built.push((path.to_string(), drv.to_owned()));
+                Ok(Some(host::PathInfo {
+                    nar_hash: HASH.into(),
+                    nar_size: 64,
+                    references: BTreeSet::new(),
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(built, [(B.into(), DRV.into())]);
+        assert!(lock.closure[B].local_build);
+        assert!(lock.closure[B].nar_signature.is_empty());
+        assert_eq!(lock.attributes["glibc"].drv_path.as_deref(), Some(DRV));
+        assert!(text.contains("local_build = true"));
+        lock.closure.get_mut(B).unwrap().local_build = false;
+        assert!(lock.validate(&declaration, &trust).is_err());
+    }
+
+    #[test]
     fn requires_the_fixed_vug_runtime_and_complete_outputs() {
         let dir = tempfile::tempdir().unwrap();
         let trust = trust(dir.path());
@@ -865,22 +993,25 @@ mod tests {
         let error = generate(
             &declaration(),
             &trust,
-            (&outputs, &BTreeSet::new()),
+            &Evaluation {
+                outputs,
+                ..Evaluation::default()
+            },
             BTreeMap::new(),
             ("fixture-lock", &key()),
-            &origins,
-            fetch,
+            (&origins, fetch),
+            |_, _| Ok(None),
         )
         .unwrap_err();
         assert!(error.message.contains("vug runtime"), "{}", error.message);
         let error = generate(
             &declaration(),
             &trust,
-            (&Outputs::new(), &BTreeSet::new()),
+            &Evaluation::default(),
             parse_runtime(&[format!("vug={VUG}:bin/vug")]).unwrap(),
             ("fixture-lock", &key()),
-            &origins,
-            fetch,
+            (&origins, fetch),
+            |_, _| Ok(None),
         )
         .unwrap_err();
         assert!(error.message.contains("glibc"), "{}", error.message);

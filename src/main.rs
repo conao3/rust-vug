@@ -76,6 +76,18 @@ enum Commands {
         #[command(subcommand)]
         command: RecordCommands,
     },
+    /// Produce a read-only Home plan.
+    #[cfg(target_os = "linux")]
+    Plan(environment_cli::PlanArgs),
+    /// Switch the OS when needed, then apply Home.
+    #[cfg(target_os = "linux")]
+    Switch(environment_cli::SwitchArgs),
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Internal {
+        #[command(subcommand)]
+        command: InternalCommands,
+    },
     /// User environment management.
     #[cfg(target_os = "linux")]
     Home {
@@ -93,6 +105,17 @@ enum Commands {
     Store {
         #[command(subcommand)]
         command: StoreCommands,
+    },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Subcommand)]
+enum InternalCommands {
+    Signal {
+        #[arg(long, value_enum)]
+        signal: declaration::ReloadSignal,
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        pid: i32,
     },
 }
 
@@ -278,6 +301,33 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
                 print_environment(environment_record::lock_command(args), cli.output)
             }
         },
+        #[cfg(target_os = "linux")]
+        Commands::Plan(args) => print_environment(
+            environment_cli::home_command(&environment_cli::HomeCommands::Plan(args.clone())),
+            cli.output,
+        ),
+        #[cfg(target_os = "linux")]
+        Commands::Switch(args) => {
+            print_environment(environment_cli::switch_command(args), cli.output)
+        }
+        #[cfg(target_os = "linux")]
+        Commands::Internal {
+            command: InternalCommands::Signal { signal, pid },
+        } => {
+            let signal = match signal {
+                declaration::ReloadSignal::Hup => libc::SIGHUP,
+                declaration::ReloadSignal::Usr1 => libc::SIGUSR1,
+                declaration::ReloadSignal::Usr2 => libc::SIGUSR2,
+            };
+            if unsafe { libc::kill(*pid, signal) } == 0 {
+                Ok(0)
+            } else {
+                Err((
+                    version::other_status(),
+                    std::io::Error::last_os_error().to_string(),
+                ))
+            }
+        }
         #[cfg(target_os = "linux")]
         Commands::Home { command } => {
             print_environment(environment_cli::home_command(command), cli.output)

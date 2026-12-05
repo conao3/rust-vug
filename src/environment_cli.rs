@@ -70,7 +70,7 @@ pub enum HomeCommands {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct PlanArgs {
     #[arg(long, default_value = "vug.star")]
     file: PathBuf,
@@ -78,6 +78,15 @@ pub struct PlanArgs {
     lock: Option<PathBuf>,
     #[arg(long)]
     allow_protected: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct SwitchArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    /// Print the combined plan without switching anything.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -133,6 +142,192 @@ fn plan(host: &Host, args: &PlanArgs, generation: Option<u64>) -> Output {
         args.allow_protected.clone(),
     )?;
     Ok((Some(serde_json::to_value(plan).map_err(Failure::io)?), 0))
+}
+
+pub fn switch_command(args: &SwitchArgs) -> Output {
+    let host = Host::local()?;
+    let (plan, os, guarded) = env::switch_plan(
+        &host,
+        &args.plan.file,
+        args.plan.lock.as_deref(),
+        &args.plan.allow_protected,
+    )?;
+    let current = || crate::observe_os::current_system().map_err(os_error);
+    let observe = |candidate: &vug::declaration::Os| {
+        crate::observe_os::run(
+            &candidate.candidate,
+            candidate.postprocess.as_deref(),
+            false,
+        )
+        .map(|(report, _)| report)
+        .map_err(os_error)
+    };
+    switch(
+        plan,
+        os.as_ref(),
+        (args.dry_run, &args.plan.allow_protected, &guarded),
+        (current, observe),
+        |from, to| {
+            let _guard = host.exclusive()?;
+            crate::observe_os::switch_system(from, to).map_err(os_error)
+        },
+        |plan, os| operation::apply_plan(&host, plan, true, Some(os)),
+    )
+}
+
+fn os_error((code, message): (i32, String)) -> E {
+    if code == crate::version::failure_status() {
+        Failure::invalid(message)
+    } else {
+        Failure::io(message)
+    }
+}
+
+struct OsPlan {
+    from: Option<String>,
+    report: Option<Value>,
+    blocked: Vec<String>,
+}
+
+impl OsPlan {
+    fn new(
+        os: Option<&vug::declaration::Os>,
+        protected: &BTreeSet<String>,
+        allow: &[String],
+        home_allow: &BTreeSet<String>,
+        current: impl FnOnce() -> Result<String, E>,
+        observe: impl FnOnce(&vug::declaration::Os) -> Result<Value, E>,
+    ) -> Result<Self, E> {
+        let from = os.map(|_| current()).transpose()?;
+        let mut report = None;
+        let mut blocked = vec![];
+        let mut used = home_allow.clone();
+        if let Some(os) = os
+            && from.as_deref() != Some(&os.candidate)
+        {
+            let observation = observe(os)?;
+            if observation["static_diff"]["from_toplevel"].as_str() != from.as_deref() {
+                return Err(Failure::preconditions(
+                    "the running OS changed during observation",
+                ));
+            }
+            let units = observation["static_diff"]["units"]
+                .as_array()
+                .ok_or_else(|| Failure::io("invalid OS unit observation"))?;
+            for unit in units {
+                let name = unit["name"]
+                    .as_str()
+                    .ok_or_else(|| Failure::io("invalid observed unit"))?;
+                if protected.contains(name) || unit["guard"] == "blocked" {
+                    if allow.iter().any(|allowed| allowed == name) {
+                        used.insert(name.to_owned());
+                    } else {
+                        blocked.push(name.to_owned());
+                    }
+                }
+            }
+            blocked.sort();
+            blocked.dedup();
+            report = Some(observation);
+        }
+        if allow.iter().any(|name| !used.contains(name)) {
+            return Err(Failure::invalid(
+                "protected override must name a managed Home unit or a protected OS change",
+            ));
+        }
+        Ok(Self {
+            from,
+            report,
+            blocked,
+        })
+    }
+}
+
+fn switch(
+    plan: env::Plan,
+    os: Option<&vug::declaration::Os>,
+    (dry_run, allow, guarded): (bool, &[String], &BTreeSet<String>),
+    (current, observe): (
+        impl FnOnce() -> Result<String, E>,
+        impl FnOnce(&vug::declaration::Os) -> Result<Value, E>,
+    ),
+    switch_os: impl FnOnce(&str, &str) -> Result<i32, E>,
+    apply_home: impl FnOnce(&env::Plan, &Value) -> Result<(Value, i32), E>,
+) -> Output {
+    let warnings = &plan.warnings;
+    let os_plan = OsPlan::new(
+        os,
+        guarded,
+        allow,
+        &plan.fixed.allow_protected,
+        current,
+        observe,
+    )?;
+    let to = os.map(|os| os.candidate.as_str());
+    let from = os_plan.from.as_deref();
+    let mut os = json!({"status": "unchanged", "from": from, "to": to});
+    if let Some(report) = os_plan.report {
+        os["status"] = json!("planned");
+        os["observation"] = report;
+    }
+    if !os_plan.blocked.is_empty() {
+        os["status"] = json!("blocked");
+        os["blocked_units"] = json!(os_plan.blocked);
+        return Ok((
+            Some(json!({
+                "schema_version": 1, "dry_run": dry_run, "os": os, "home": {"status": "skipped"},
+                "warnings": warnings,
+            })),
+            crate::version::failure_status(),
+        ));
+    }
+    if dry_run {
+        return Ok((
+            Some(json!({
+                "schema_version": 1, "dry_run": true, "os": os, "home": plan, "warnings": warnings,
+            })),
+            0,
+        ));
+    }
+    if let Err(error) = plan.ensure_ready() {
+        return Ok((
+            Some(json!({
+                "schema_version": 1, "os": os, "home": error.json(), "warnings": warnings,
+            })),
+            error.exit,
+        ));
+    }
+    if os["status"] == "planned" {
+        match switch_os(from.unwrap(), to.unwrap()) {
+            Ok(0) => {
+                os["status"] = json!("switched");
+                os["exit_code"] = json!(0);
+            }
+            Ok(code) => {
+                os["status"] = json!("failed");
+                os["exit_code"] = json!(code);
+            }
+            Err(error) => {
+                os["status"] = json!("failed");
+                os["error"] = json!(error.message);
+            }
+        }
+        if os["status"] == "failed" {
+            return Ok((
+                Some(json!({
+                    "schema_version": 1, "os": os, "home": {"status": "skipped"}, "warnings": warnings,
+                })),
+                crate::version::other_status(),
+            ));
+        }
+    }
+    let (home, exit) = apply_home(&plan, &os).unwrap_or_else(|error| (error.json(), error.exit));
+    Ok((
+        Some(json!({
+            "schema_version": 1, "os": os, "home": home, "warnings": warnings,
+        })),
+        exit,
+    ))
 }
 
 pub fn lease(dir: &Path) -> Result<File, E> {
@@ -609,7 +804,120 @@ pub fn gc_command(args: &GcArgs) -> Output {
 
 #[cfg(test)]
 mod tests {
-    use super::elf_executable;
+    use super::*;
+
+    fn switch_fixture() -> env::Plan {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "kind": "apply",
+            "plan_id": "fixture",
+            "state": "ready",
+            "code": null,
+            "fixed": {
+                "profile": {"host": "example", "uid": 1, "id": "example", "kind": "home", "backend": "nix-daemon"},
+                "inputs": {"declaration": "vug.star", "loaded_modules": [], "lock": "vug.lock"},
+                "declaration_digest": "",
+                "lock_digest": "",
+                "host_policy_digest": "",
+                "from_generation": null,
+                "to_generation": 1,
+                "forward": true,
+                "allow_protected": [],
+                "outputs": [], "files": [], "units": [],
+                "preconditions_scope": {"files": [], "units": [], "reserved_generation": 1},
+                "preconditions": "",
+            },
+            "estimates": null, "os_observation": null, "warnings": ["fixture warning"],
+        })).unwrap()
+    }
+
+    #[test]
+    fn matching_os_does_not_observe_or_invoke_the_switch_runner() {
+        let os = vug::declaration::Os {
+            candidate: "same".into(),
+            postprocess: None,
+        };
+        let (value, status) = switch(
+            switch_fixture(),
+            Some(&os),
+            (false, &[], &BTreeSet::new()),
+            (|| Ok("same".into()), |_| panic!("unchanged OS observation")),
+            |_, _| panic!("unchanged OS switch"),
+            |_, os| {
+                assert_eq!(os["status"], "unchanged");
+                Ok((json!({"state": "succeeded"}), 0))
+            },
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(value.unwrap()["warnings"], json!(["fixture warning"]));
+    }
+
+    fn observed_with_tmux(_: &vug::declaration::Os) -> Result<Value, E> {
+        Ok(json!({"static_diff": {"from_toplevel": "old", "units": [
+            {"name": "tmux-server.service", "guard": "blocked"}
+        ]}}))
+    }
+
+    #[test]
+    fn protected_os_change_aborts_before_either_runner() {
+        let os = vug::declaration::Os {
+            candidate: "new".into(),
+            postprocess: None,
+        };
+        let (value, status) = switch(
+            switch_fixture(),
+            Some(&os),
+            (false, &[], &BTreeSet::new()),
+            (|| Ok("old".into()), observed_with_tmux),
+            |_, _| panic!("blocked OS switch"),
+            |_, _| panic!("blocked Home apply"),
+        )
+        .unwrap();
+        assert_eq!(status, 254);
+        assert_eq!(
+            value.unwrap()["os"]["blocked_units"],
+            json!(["tmux-server.service"])
+        );
+    }
+
+    #[test]
+    fn os_and_home_failures_keep_distinct_results() {
+        let candidate = vug::declaration::Os {
+            candidate: "new".into(),
+            postprocess: None,
+        };
+        let allow = ["tmux-server.service".into()];
+        let guarded = BTreeSet::new();
+        let run = |os_exit| {
+            switch(
+                switch_fixture(),
+                Some(&candidate),
+                (false, &allow, &guarded),
+                (|| Ok("old".into()), observed_with_tmux),
+                |from, to| {
+                    assert_eq!((from, to), ("old", "new"));
+                    Ok(os_exit)
+                },
+                |_, os| {
+                    assert_eq!(os_exit, 0, "Home apply ran after OS failure");
+                    assert_eq!(os["status"], "switched");
+                    Ok((json!({"state": "aborted"}), 254))
+                },
+            )
+            .unwrap()
+        };
+        let (failed, status) = run(17);
+        let failed = failed.unwrap();
+        assert_eq!(status, 255);
+        assert_eq!(failed["os"]["exit_code"], 17);
+        assert_eq!(failed["home"]["status"], "skipped");
+        let (split, status) = run(0);
+        let split = split.unwrap();
+        assert_eq!(status, 254);
+        assert_eq!(split["os"]["status"], "switched");
+        assert_eq!(split["home"]["state"], "aborted");
+    }
 
     #[test]
     fn local_executables_must_be_elf() {

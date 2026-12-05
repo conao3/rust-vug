@@ -222,11 +222,37 @@ impl Cache {
         origins: &[Origin],
         limits: Limits,
     ) -> Result<(), Error> {
+        self.probe(object, origins, limits, false)
+    }
+
+    pub fn archive_available(
+        &self,
+        object: &Object,
+        origins: &[Origin],
+        limits: Limits,
+    ) -> Result<(), Error> {
+        self.probe(object, origins, limits, true)
+    }
+
+    fn probe(
+        &self,
+        object: &Object,
+        origins: &[Origin],
+        limits: Limits,
+        archive: bool,
+    ) -> Result<(), Error> {
         let mut transport = None;
         for origin in origins {
-            match self.lookup(origin, object, limits) {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) => (),
+            let available = self
+                .lookup(origin, object, limits)
+                .and_then(|info| match info {
+                    Some(info) if archive => self.get(origin, &info.url).map(|body| body.is_some()),
+                    Some(_) => Ok(true),
+                    None => Ok(false),
+                });
+            match available {
+                Ok(true) => return Ok(()),
+                Ok(false) => (),
                 Err(Error::Transport(message)) => transport = Some(message),
                 Err(e) => return Err(e),
             }

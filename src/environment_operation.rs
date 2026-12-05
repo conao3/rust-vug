@@ -32,6 +32,10 @@ struct Status {
     active_generation: Option<u64>,
     journal: PathBuf,
     units: Vec<UnitResult>,
+    #[serde(default)]
+    avoided_local_builds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    os: Option<Value>,
     recovery: Value,
     detail: Value,
     boot_id: String,
@@ -195,6 +199,12 @@ impl Operation {
                             .into(),
                         })
                         .collect(),
+                    avoided_local_builds: vec![],
+                    os: if dir.join("os.json").exists() {
+                        Some(env::read_json(&dir.join("os.json"))?)
+                    } else {
+                        None
+                    },
                     recovery: Value::Null,
                     detail: Value::Null,
                     boot_id: boot_id()?,
@@ -487,18 +497,48 @@ fn fixed_worker(host: &Host) -> Result<PathBuf, E> {
 }
 
 pub fn apply(host: &Host, path: &Path, wait: bool) -> Result<(Value, i32), E> {
-    let plan = Plan::load(path)?;
+    apply_plan(host, &Plan::load(path)?, wait, None)
+}
+
+pub fn apply_plan(
+    host: &Host,
+    plan: &Plan,
+    wait: bool,
+    os: Option<&Value>,
+) -> Result<(Value, i32), E> {
+    plan.ensure_ready()?;
     if plan.fixed.login.is_some() {
         return Err(Failure::invalid(
             "login plans can only be executed by the login watcher",
         ));
     }
     plan.check_host(host)?;
-    host::require_linger(&host.ctx.user)?;
-    fixed_worker(host)?;
+    if os.is_none() {
+        host::require_linger(&host.ctx.user)?;
+        fixed_worker(host)?;
+    }
     host.initialize()?;
-    let id = save_plan(host, &plan)?;
-    from_dir(host, &id, false, wait)
+    let id = save_plan(host, plan)?;
+    if let Some(os) = os {
+        env::save_json(&opdir(host, &id)?.join("os.json"), os)?;
+    }
+    match from_dir(host, &id, false, wait) {
+        Ok(result) => Ok(result),
+        Err(error) if os.is_some() => {
+            let mut op = Operation::load(host, &id, false)?;
+            if !op.dir.join("status.json").exists() {
+                op.status.finish("aborted", Some(&error));
+                op.snapshot()?;
+                Ok((
+                    serde_json::to_value(op.status).map_err(Failure::io)?,
+                    error.exit,
+                ))
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn save_plan(host: &Host, plan: &Plan) -> Result<String, E> {
@@ -614,20 +654,21 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     })?;
     op.phase("running", "fetching")?;
     if plan.kind == "apply" {
-        op.action("closure", || {
+        let mut avoided = vec![];
+        let acquired = op.action("closure", || {
             if checked.declaration.profile.store_backend == Backend::VugOwned {
                 host.init_store()?;
             }
             host::pin_objects(
-                &checked.declaration.profile,
-                &checked.lock,
-                &checked.trust,
-                host.uid,
-                &checked.objects,
-                &host.store,
+                host,
+                &checked,
+                &plan.fixed.acquisition,
                 &generation.join("roots"),
+                &mut avoided,
             )
-        })?;
+        });
+        op.status.avoided_local_builds = avoided;
+        acquired?;
         op.action("generation-contents", || {
             prepare(host, &checked, &target, &generation)
         })?;
@@ -658,6 +699,11 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     }
     op.phase("running", "switching")?;
     op.action("current", || switch_current(host, &plan, false))?;
+    if let Some(before) = &plan.fixed.stable_current
+        && before.leaf != plan.stable_target()
+    {
+        op.action("stable-current", || switch_stable(host, &plan, false))?;
+    }
     for file in &plan.fixed.files {
         if file.before.leaf == file.after {
             continue;
@@ -699,7 +745,7 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     }
     let protected = units::protected_units(&checked.trust, plan_protected(&plan.fixed.units));
     for (i, unit) in plan.fixed.units.iter().enumerate() {
-        if unit.after == unit.before.leaf {
+        if unit.after == unit.before.leaf && !unit_job(&unit.action) {
             continue;
         }
         let result = if unit_job(&unit.action) {
@@ -718,10 +764,15 @@ fn prepare(host: &Host, checked: &Checked, target: &Manifest, dir: &Path) -> Res
     files::private_dir(&dir.join("files"), host.uid, true)?;
     files::private_dir(&dir.join("units"), host.uid, true)?;
     files::private_dir(&dir.join("bin"), host.uid, true)?;
-    for (path, file) in &target.declaration.dotfiles {
+    for (path, bytes) in &checked.file_data {
         let destination = dir.join("files").join(path);
         fs::create_dir_all(destination.parent().unwrap()).map_err(Failure::io)?;
-        env::save_read_only(&destination, &checked.data[&file.source])?;
+        let writable = target
+            .declaration
+            .dotfiles
+            .get(path)
+            .is_none_or(|file| file.text.is_some());
+        env::save_dotfile(&destination, bytes, writable)?;
     }
     if !target.declaration.secrets.is_empty() {
         let encrypted = dir.join("encrypted");
@@ -749,12 +800,27 @@ fn prepare(host: &Host, checked: &Checked, target: &Manifest, dir: &Path) -> Res
             let source = physical.join("bin");
             let entries = match fs::read_dir(&source) {
                 Ok(entries) => entries,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    continue;
+                }
                 Err(e) => return Err(Failure::io(e)),
             };
             for entry in entries {
                 let entry = entry.map_err(Failure::io)?;
-                if entry.file_type().map_err(Failure::io)?.is_dir() {
+                let metadata = match fs::metadata(entry.path()) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        // Private-store outputs can contain absolute links to other locked outputs.
+                        let resolved = fs::read_link(entry.path()).map_err(Failure::io)?;
+                        if backend != Backend::VugOwned || !resolved.starts_with("/nix/store") {
+                            continue;
+                        }
+                        let relative = resolved.strip_prefix("/nix/store").unwrap();
+                        fs::metadata(host.store.join(relative)).map_err(Failure::io)?
+                    }
+                    Err(error) => return Err(Failure::io(error)),
+                };
+                if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
                     continue;
                 }
                 let filename = entry.file_name();
@@ -771,6 +837,21 @@ fn prepare(host: &Host, checked: &Checked, target: &Manifest, dir: &Path) -> Res
                     Err(e) => return Err(Failure::io(e)),
                 }
             }
+        }
+    }
+    for entry in target.declaration.desktop_entries.values() {
+        let expected = Path::new(target.lock.output(&entry.package, &entry.output))
+            .join("bin")
+            .join(entry.program());
+        if fs::read_link(dir.join("bin").join(entry.program()))
+            .ok()
+            .as_ref()
+            != Some(&expected)
+        {
+            return Err(Failure::invalid(format!(
+                "desktop executable missing: {}",
+                entry.executable
+            )));
         }
     }
     env::save_read_only(
@@ -862,6 +943,21 @@ fn switch_current(host: &Host, plan: &Plan, reverse: bool) -> Result<(), E> {
     files::switch(&dir, "current", &before, &after, &actual.parents)
 }
 
+fn switch_stable(host: &Host, plan: &Plan, reverse: bool) -> Result<(), E> {
+    let original = &plan.fixed.stable_current.as_ref().unwrap().leaf;
+    let target = plan.stable_target();
+    let (before, after) = if reverse {
+        (&target, original)
+    } else {
+        (original, &target)
+    };
+    let actual = files::snapshot(&host.state, "current")?;
+    if reverse && !actual.backup && actual.leaf == *after {
+        return Ok(());
+    }
+    files::switch(&host.state, "current", before, after, &actual.parents)
+}
+
 fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
     let events = read_events(&op.dir)?;
     let attempted = |target: &str| {
@@ -896,6 +992,9 @@ fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
         if attempted(&target) {
             op.action(&target, || reverse(&file.path, &file.before, &file.after))?;
         }
+    }
+    if attempted("stable-current") {
+        op.action("stable-current", || switch_stable(host, &plan, true))?;
     }
     if attempted("current") {
         op.action("current", || switch_current(host, &plan, true))?;

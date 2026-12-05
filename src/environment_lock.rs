@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -229,6 +229,13 @@ impl Trust {
         backend: Backend,
         uid: u32,
     ) -> Result<Vec<Origin>, String> {
+        if hint.is_empty() {
+            return Ok(self
+                .candidates(profile, backend, uid)?
+                .into_iter()
+                .map(|(_, origin)| origin)
+                .collect());
+        }
         let preferred = self.allowed(hint, profile, backend)?;
         let mut result = Vec::new();
         for (url, origin) in std::iter::once((hint, preferred)).chain(
@@ -328,6 +335,8 @@ pub struct Attribute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<String>,
     pub outputs: BTreeMap<String, Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drv_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<crate::declaration::Plugin>,
 }
@@ -365,9 +374,14 @@ pub struct ClosureEntry {
     pub nar_hash: String,
     pub nar_size: u64,
     pub references: Vec<String>,
+    #[serde(default)]
     pub substituter_hint: String,
+    #[serde(default)]
     pub verified_key_name: String,
+    #[serde(default)]
     pub nar_signature: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_build: bool,
 }
 
 impl Lock {
@@ -377,6 +391,31 @@ impl Lock {
 
     pub fn output(&self, package: &str, output: &str) -> &str {
         &self.attributes[package].outputs[output].store_path
+    }
+
+    /// Associate paths with a locked package output's derivation, preferring direct
+    /// outputs, then the nearest covering output, with package/output order as a tie-break.
+    pub fn derivations(&self) -> BTreeMap<&str, &str> {
+        let mut queue = VecDeque::new();
+        for attr in self.attributes.values() {
+            if let Some(drv) = &attr.drv_path {
+                queue.extend(
+                    attr.outputs
+                        .values()
+                        .map(|out| (out.store_path.as_str(), drv.as_str())),
+                );
+            }
+        }
+        let mut paths = BTreeMap::new();
+        while let Some((path, drv)) = queue.pop_front() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = paths.entry(path) {
+                entry.insert(drv);
+                if let Some(entry) = self.closure.get(path) {
+                    queue.extend(entry.references.iter().map(|r| (r.as_str(), drv)));
+                }
+            }
+        }
+        paths
     }
 
     pub fn validate(
@@ -414,6 +453,9 @@ impl Lock {
                     && attr.outputs.keys().eq(package.outputs.iter()),
                 || format!("lock attribute does not match declaration: {id}"),
             )?;
+            if let Some(drv) = &attr.drv_path {
+                derivation_path(drv)?;
+            }
             roots.extend(
                 attr.outputs
                     .values()
@@ -481,18 +523,30 @@ impl Lock {
                     .map(|p| store_path(p))
                     .collect::<Result<_, _>>()?,
             };
-            let origin = trust.allowed(
-                &entry.substituter_hint,
-                &declaration.profile.id,
-                declaration.profile.store_backend,
-            )?;
-            let raw_key = origin
-                .keys
-                .get(&entry.verified_key_name)
-                .ok_or("lock uses unauthorized NAR key")?;
-            object.verify_signature(&signed::key(raw_key)?, &entry.nar_signature)?;
+            let unsigned = entry.substituter_hint.is_empty()
+                && entry.verified_key_name.is_empty()
+                && entry.nar_signature.is_empty();
+            if !(entry.local_build && unsigned) {
+                let origin = trust.allowed(
+                    &entry.substituter_hint,
+                    &declaration.profile.id,
+                    declaration.profile.store_backend,
+                )?;
+                let raw_key = origin
+                    .keys
+                    .get(&entry.verified_key_name)
+                    .ok_or("lock uses unauthorized NAR key")?;
+                object.verify_signature(&signed::key(raw_key)?, &entry.nar_signature)?;
+            }
             objects.insert(path, object);
         }
+        let derivations = self.derivations();
+        check(
+            self.closure
+                .iter()
+                .all(|(path, entry)| !entry.local_build || derivations.contains_key(path.as_str())),
+            || "local-build closure entries require a locked covering derivation".into(),
+        )?;
         let sorted = reachable(
             roots
                 .into_iter()
@@ -520,6 +574,13 @@ impl Lock {
         )?;
         Ok(sorted)
     }
+}
+
+pub fn derivation_path(path: &str) -> Result<StorePath, String> {
+    check(path.ends_with(".drv"), || {
+        "expected a Nix derivation path".into()
+    })?;
+    path.parse()
 }
 
 pub fn store_path(path: &str) -> Result<StorePath, String> {

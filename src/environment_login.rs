@@ -107,6 +107,7 @@ pub fn watcher(host: &Host, checked: &Checked, generation: u64) -> Result<Manage
         credential_digest: None,
         policy: RestartPolicy::Restart,
         protected: false,
+        timer: None,
     })
 }
 

@@ -20,6 +20,8 @@ const MAX_HEAP: usize = 16 * 1024 * 1024;
 const TOTAL_TICKS: u64 = 200_000;
 const MAX_RESULT_DEPTH: usize = 48;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const DECLARATION_RESULT_BYTES: usize = 20 * 1024 * 1024;
+const DECLARATION_HEAP: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +235,12 @@ impl<'a> Session<'a> {
             }
         }
 
+        let configure = matches!(entry, Entry::Configure(_));
+        let max_heap = if self.package.is_none() {
+            DECLARATION_HEAP
+        } else {
+            MAX_HEAP
+        };
         let table: HashMap<_, _> = loads
             .iter()
             .map(|(id, path)| (id.as_str(), &self.modules[path]))
@@ -243,7 +251,7 @@ impl<'a> Session<'a> {
             eval.set_loader(&loader);
             eval.set_max_callstack_size(MAX_CALL_DEPTH)
                 .map_err(|e| e.to_string())?;
-            eval.set_max_heap_size(MAX_HEAP)
+            eval.set_max_heap_size(max_heap)
                 .map_err(|e| e.to_string())?;
             eval.set_max_tick_count(self.ticks.max(1))
                 .map_err(|e| e.to_string())?;
@@ -270,7 +278,7 @@ impl<'a> Session<'a> {
                 Entry::Helper => None,
             };
             let ticks = eval.get_total_tick_count();
-            if ticks > self.ticks || module.heap().allocated_bytes() > MAX_HEAP {
+            if ticks > self.ticks || module.heap().allocated_bytes() > max_heap {
                 return Err("Starlark evaluation resource limit exceeded".into());
             }
             let result = data
@@ -278,8 +286,12 @@ impl<'a> Session<'a> {
                     if DictRef::from_value(value).is_none() {
                         return Err("expected a Starlark dictionary".into());
                     }
-                    let mut remaining = MAX_RESULT_BYTES;
-                    pure_value(value, 0, &mut remaining)
+                    let (scope, mut remaining) = if configure {
+                        (ResultScope::Declaration, DECLARATION_RESULT_BYTES)
+                    } else {
+                        (ResultScope::Strict, MAX_RESULT_BYTES)
+                    };
+                    pure_value(value, 0, &mut remaining, scope)
                 })
                 .transpose()?;
             drop(eval);
@@ -299,15 +311,42 @@ impl<'a> Session<'a> {
     }
 }
 
-fn pure_value(value: StarValue<'_>, depth: usize, remaining: &mut usize) -> Result<Value, String> {
+#[derive(Clone, Copy)]
+enum ResultScope {
+    Strict,
+    Declaration,
+    Dotfiles,
+    Dotfile,
+    Data,
+    Text,
+}
+
+impl ResultScope {
+    fn child(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Declaration, "dotfiles") => Self::Dotfiles,
+            (Self::Dotfiles, _) => Self::Dotfile,
+            (Self::Dotfile, "data") | (Self::Data, _) => Self::Data,
+            (Self::Dotfile, "text") => Self::Text,
+            _ => Self::Strict,
+        }
+    }
+}
+
+fn pure_value(
+    value: StarValue<'_>,
+    depth: usize,
+    remaining: &mut usize,
+    scope: ResultScope,
+) -> Result<Value, String> {
     fn charge(remaining: &mut usize, size: usize) -> Result<(), String> {
         *remaining = remaining
             .checked_sub(size)
             .ok_or("Starlark result size limit exceeded")?;
         Ok(())
     }
-    fn string(s: &str, remaining: &mut usize) -> Result<String, String> {
-        if s.contains(['\0', '\n', '\r']) {
+    fn string(s: &str, remaining: &mut usize, multiline: bool) -> Result<String, String> {
+        if !multiline && s.contains(['\0', '\n', '\r']) {
             return Err("Starlark output strings may not contain NUL or newlines".into());
         }
         charge(remaining, s.len())?;
@@ -317,8 +356,23 @@ fn pure_value(value: StarValue<'_>, depth: usize, remaining: &mut usize) -> Resu
         return Err("Starlark result depth limit exceeded".into());
     }
     charge(remaining, 32)?;
+    let data = matches!(scope, ResultScope::Data);
     if let Some(s) = value.unpack_str() {
-        Ok(Value::String(string(s, remaining)?))
+        Ok(Value::String(string(
+            s,
+            remaining,
+            data || matches!(scope, ResultScope::Text),
+        )?))
+    } else if data && value.is_none() {
+        Ok(Value::Null)
+    } else if data && value.get_type() == "float" {
+        value
+            .to_str()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .ok_or_else(|| "dotfile float must be finite".into())
     } else if let Some(b) = value.unpack_bool() {
         Ok(Value::Bool(b))
     } else if value.get_type() == "int" {
@@ -332,7 +386,7 @@ fn pure_value(value: StarValue<'_>, depth: usize, remaining: &mut usize) -> Resu
     } else if let Some(list) = ListRef::from_value(value) {
         list.content()
             .iter()
-            .map(|v| pure_value(*v, depth + 1, remaining))
+            .map(|v| pure_value(*v, depth + 1, remaining, scope.child("")))
             .collect()
     } else if let Some(dict) = DictRef::from_value(value) {
         dict.iter()
@@ -340,7 +394,10 @@ fn pure_value(value: StarValue<'_>, depth: usize, remaining: &mut usize) -> Resu
                 let k = k
                     .unpack_str()
                     .ok_or("Starlark result dictionary keys must be strings")?;
-                Ok((string(k, remaining)?, pure_value(v, depth + 1, remaining)?))
+                Ok((
+                    string(k, remaining, data)?,
+                    pure_value(v, depth + 1, remaining, scope.child(k))?,
+                ))
             })
             .collect::<Result<Map<String, Value>, _>>()
             .map(Value::Object)

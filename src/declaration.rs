@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,12 @@ pub struct Declaration {
     pub dotfiles: BTreeMap<String, Dotfile>,
     #[serde(default)]
     pub units: BTreeMap<String, Unit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timers: BTreeMap<String, Timer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub desktop_entries: BTreeMap<String, DesktopEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub secrets: BTreeMap<String, Secret>,
     #[serde(default)]
@@ -119,7 +128,242 @@ pub struct Mapping {
 #[serde(deny_unknown_fields)]
 pub struct Dotfile {
     pub owner: VugOwner,
-    pub source: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub source: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub format: Option<DotfileFormat>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub data: Option<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub text: Option<String>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DotfileFormat {
+    Json,
+    Toml,
+    Yaml,
+    Ini,
+}
+
+pub const FILE_LIMIT: usize = 16 * 1024 * 1024;
+
+impl Dotfile {
+    pub fn generated(&self) -> Result<Option<Vec<u8>>, String> {
+        let text = match (&self.source, self.format, &self.data, &self.text) {
+            (Some(source), None, None, None) if relative(source) => return Ok(None),
+            (None, None, None, Some(text)) if !text.contains('\0') => text.clone(),
+            (None, Some(format), Some(data), None) => {
+                let mut data = data.clone();
+                data.sort_all_objects();
+                match format {
+                    DotfileFormat::Json => format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?
+                    ),
+                    DotfileFormat::Toml => {
+                        check(data.is_object(), || "TOML requires a table root".into())?;
+                        toml::to_string_pretty(&toml_value(&data)?).map_err(|e| e.to_string())?
+                    }
+                    // YAML 1.2 supports JSON flow collections and string quoting.
+                    DotfileFormat::Yaml => {
+                        let json =
+                            serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+                        let mut yaml = String::new();
+                        for c in json.chars() {
+                            if matches!(
+                                c,
+                                '\u{7f}'
+                                    ..='\u{9f}'
+                                        | '\u{2028}'
+                                        | '\u{2029}'
+                                        | '\u{feff}'
+                                        | '\u{fffe}'
+                                        | '\u{ffff}'
+                            ) {
+                                write!(yaml, "\\u{:04x}", c as u32).unwrap();
+                            } else {
+                                yaml.push(c);
+                            }
+                        }
+                        yaml.push('\n');
+                        yaml
+                    }
+                    DotfileFormat::Ini => render_ini(&data)?,
+                }
+            }
+            _ => return Err("expected exactly one of source, format with data, or text".into()),
+        };
+        check(text.len() <= FILE_LIMIT, || {
+            "generated dotfile exceeds size limit".into()
+        })?;
+        Ok(Some(text.into_bytes()))
+    }
+}
+
+fn toml_value(value: &Value) -> Result<toml::Value, String> {
+    use toml::Value as T;
+    match value {
+        Value::Null => Err("TOML forbids nulls".into()),
+        Value::Bool(value) => Ok(T::Boolean(*value)),
+        Value::Number(n) if n.is_f64() => n
+            .as_f64()
+            .map(T::Float)
+            .ok_or_else(|| "invalid TOML float".into()),
+        Value::Number(n) => n
+            .as_i64()
+            .map(T::Integer)
+            .ok_or_else(|| "TOML integer out of range".into()),
+        Value::String(value) => Ok(T::String(value.clone())),
+        Value::Array(items) => items
+            .iter()
+            .map(toml_value)
+            .collect::<Result<_, _>>()
+            .map(T::Array),
+        Value::Object(items) => items
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), toml_value(value)?)))
+            .collect::<Result<_, _>>()
+            .map(T::Table),
+    }
+}
+
+fn render_ini(value: &Value) -> Result<String, String> {
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.trim() == name
+            && !name.contains(['=', ':', '[', ']', '#', ';'])
+            && !name.chars().any(char::is_control)
+    }
+    fn scalar(out: &mut String, key: &str, value: &Value) -> Result<(), String> {
+        check(valid_name(key), || format!("invalid INI key {key:?}"))?;
+        let value = match value {
+            Value::String(s) if !s.chars().any(char::is_control) => s.clone(),
+            Value::Bool(_) | Value::Number(_) => value.to_string(),
+            Value::Null => String::new(),
+            _ => return Err("INI values must be single-line scalars".into()),
+        };
+        writeln!(out, "{key}={value}").unwrap();
+        Ok(())
+    }
+    let table = value.as_object().ok_or("INI requires a map root")?;
+    let mut out = String::new();
+    for (key, value) in table.iter().filter(|(_, value)| !value.is_object()) {
+        scalar(&mut out, key, value)?;
+    }
+    for (section, values) in table
+        .iter()
+        .filter_map(|(key, value)| Some((key, value.as_object()?)))
+    {
+        check(valid_name(section), || {
+            format!("invalid INI section {section:?}")
+        })?;
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        writeln!(out, "[{section}]").unwrap();
+        for (key, value) in values {
+            scalar(&mut out, key, value)?;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timer {
+    pub owner: VugOwner,
+    pub unit: String,
+    pub on_calendar: Option<String>,
+    pub on_boot_sec: Option<String>,
+    pub on_unit_active_sec: Option<String>,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopEntry {
+    pub owner: VugOwner,
+    pub name: String,
+    pub package: String,
+    #[serde(default = "default_output")]
+    pub output: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub icon: Option<String>,
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub terminal: bool,
+    #[serde(default)]
+    pub no_display: bool,
+}
+
+fn default_output() -> String {
+    "out".into()
+}
+
+impl DesktopEntry {
+    pub fn path(id: &str) -> String {
+        format!(".local/share/applications/{id}.desktop")
+    }
+
+    pub fn program(&self) -> &str {
+        self.executable
+            .strip_prefix("bin/")
+            .unwrap_or(&self.executable)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[value(rename_all = "UPPER")]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ReloadSignal {
+    Hup,
+    Usr1,
+    Usr2,
+}
+
+impl ReloadSignal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hup => "HUP",
+            Self::Usr1 => "USR1",
+            Self::Usr2 => "USR2",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -145,6 +389,8 @@ pub struct Unit {
     pub reload_executable: Option<String>,
     #[serde(default)]
     pub reload_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_signal: Option<ReloadSignal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -218,6 +464,17 @@ pub fn unit_name(value: &str) -> bool {
         && !value.starts_with("vug-apply-")
 }
 
+pub fn timer_name(value: &str) -> bool {
+    value
+        .strip_prefix("vug-")
+        .and_then(|v| v.strip_suffix(".timer"))
+        .is_some_and(identifier)
+}
+
+fn single_line(value: &str) -> bool {
+    !value.chars().any(char::is_control)
+}
+
 pub fn overlaps(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|v| v.starts_with('/'))
@@ -251,7 +508,19 @@ impl Declaration {
     }
 
     pub fn digest(&self) -> Result<String, String> {
-        digest(self)
+        let mut generated = BTreeMap::new();
+        for (path, file) in &self.dotfiles {
+            if let Some(bytes) = file.generated()? {
+                generated.insert(path, crate::starlark::sha256(&bytes));
+            }
+        }
+        if generated.is_empty() {
+            digest(self)
+        } else {
+            // Canonical JSON can encode integers and floats identically.
+            // Bind the rendered content so format-specific types stay distinct.
+            digest(&(self, generated))
+        }
     }
 
     pub fn check_target(&self, ctx: &Context) -> Result<(), String> {
@@ -284,7 +553,11 @@ impl Declaration {
         )?;
         check(
             profile.kind != Kind::Project
-                || (self.dotfiles.is_empty() && self.units.is_empty() && self.secrets.is_empty()),
+                || (self.dotfiles.is_empty()
+                    && self.units.is_empty()
+                    && self.secrets.is_empty()
+                    && self.timers.is_empty()
+                    && self.desktop_entries.is_empty()),
             || "project profiles cannot manage dotfiles, units or secrets".into(),
         )?;
         check(lowercase_hex(&self.nixpkgs.rev, 40), || {
@@ -367,7 +640,6 @@ impl Declaration {
         for (path, file) in &self.dotfiles {
             check(
                 relative(path)
-                    && relative(&file.source)
                     && !path.ends_with(".backup")
                     && ![
                         ".config/systemd/user",
@@ -380,7 +652,8 @@ impl Declaration {
                     && !files.iter().any(|p| overlaps(path, p)),
                 || format!("invalid or conflicting dotfile {path}"),
             )?;
-            files.push(path);
+            file.generated().map_err(|e| format!("{path}: {e}"))?;
+            files.push(path.as_str());
         }
         for (id, secret) in &self.secrets {
             check(
@@ -404,7 +677,9 @@ impl Declaration {
                         .iter()
                         .all(|c| self.secrets.contains_key(c))
                     && (unit.restart_policy != RestartPolicy::Reload
-                        || unit.reload_executable.is_some())
+                        || unit.reload_executable.is_some()
+                        || unit.reload_signal.is_some())
+                    && (unit.reload_signal.is_none() || unit.reload_executable.is_none())
                     && (unit.reload_executable.is_some() || unit.reload_args.is_empty())
                     && unit
                         .reload_executable
@@ -414,6 +689,56 @@ impl Declaration {
             )?;
             set(&mut unit.credentials, &format!("{name} credentials"))?;
         }
+        for (name, timer) in &self.timers {
+            let schedules = [
+                &timer.on_calendar,
+                &timer.on_boot_sec,
+                &timer.on_unit_active_sec,
+            ];
+            check(
+                timer_name(name)
+                    && self.units.contains_key(&timer.unit)
+                    && schedules.iter().any(|s| s.is_some())
+                    && schedules
+                        .into_iter()
+                        .flatten()
+                        .all(|s| !s.trim().is_empty() && single_line(s) && !s.ends_with('\\')),
+                || format!("invalid timer {name}"),
+            )?;
+        }
+        for (id, entry) in &self.desktop_entries {
+            let path = DesktopEntry::path(id);
+            let program = entry.program();
+            check(
+                !id.is_empty()
+                    && !id.contains("..")
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    && !files.iter().any(|p| overlaps(p, &path))
+                    && has_output(&entry.package, &entry.output)
+                    && !program.contains(['/', '='])
+                    && executable_and_args(program, &entry.args)
+                    && !entry.name.trim().is_empty()
+                    && std::iter::once(&entry.name)
+                        .chain(&entry.icon)
+                        .chain(&entry.comment)
+                        .chain(&entry.args)
+                        .all(|s| single_line(s))
+                    && entry.categories.iter().all(|s| {
+                        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    }),
+                || format!("invalid or conflicting desktop entry {id}"),
+            )?;
+        }
+        check(
+            self.warnings.len() <= 128
+                && self
+                    .warnings
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= 4096 && single_line(s)),
+            || "invalid declaration warnings".into(),
+        )?;
         for (id, command) in &mut self.commands {
             check(
                 identifier(id)
@@ -473,5 +798,61 @@ impl Declaration {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn invalid_dotfile_modes_and_serialization_inputs_are_rejected() {
+        for raw in [
+            json!({"source": "../escape"}),
+            json!({"source": "local", "text": "two modes"}),
+            json!({"source": "local", "data": null}),
+            json!({"format": "json"}),
+            json!({"data": 1}),
+            json!({"text": "a\0b"}),
+            json!({"format": "toml", "data": ["no table"]}),
+            json!({"format": "toml", "data": {"nested": [null]}}),
+            json!({"format": "ini", "data": {"array": [1]}}),
+            json!({"format": "ini", "data": {"outer": {"inner": {"key": 1}}}}),
+            json!({"format": "ini", "data": {"section]\n[other": {"k": 1}}}),
+            json!({"format": "ini", "data": {"key\n[other]": 1}}),
+            json!({"format": "ini", "data": {"key": "one\n[other]"}}),
+        ] {
+            let mut raw = raw;
+            raw["owner"] = json!("vug");
+            let file: Dotfile = serde_json::from_value(raw.clone()).unwrap();
+            assert!(file.generated().is_err(), "{raw:?}");
+        }
+        let text = "x".repeat(FILE_LIMIT + 1);
+        let file = Dotfile {
+            owner: VugOwner::Vug,
+            source: None,
+            format: None,
+            data: None,
+            text: Some(text),
+        };
+        assert!(file.generated().is_err());
+    }
+
+    #[test]
+    fn null_root_is_a_present_json_value_and_yaml_escapes_controls() {
+        let file: Dotfile = serde_json::from_value(json!({
+            "owner": "vug", "format": "json", "data": null
+        }))
+        .unwrap();
+        assert_eq!(file.generated().unwrap().unwrap(), b"null\n");
+        let file: Dotfile = serde_json::from_value(json!({
+            "owner": "vug", "format": "yaml", "data": {"quirks": ["yes", "\u{85}", "\u{ffff}"]}
+        }))
+        .unwrap();
+        let yaml = String::from_utf8(file.generated().unwrap().unwrap()).unwrap();
+        assert!(yaml.contains(r#""yes""#));
+        assert!(yaml.contains(r#"\u0085"#));
+        assert!(yaml.contains(r#"\uffff"#));
     }
 }
