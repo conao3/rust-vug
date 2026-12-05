@@ -16,7 +16,7 @@ sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 serde_json_canonicalizer = "0.4.1"
-starlark = "=0.14.2"
+starlark = "=0.14.3"
 toml = "1.2.3"
 ureq = "3.5"
 url = "2.5"
