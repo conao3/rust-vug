@@ -558,10 +558,8 @@ fn inspect(
     match rest {
         ["package.star"] => {
             let (before, after) = record_sides(entry)?;
-            if let Some(before) = &before
-                && before.get("upstream") != after.as_ref().and_then(|r| r.get("upstream"))
-            {
-                flag("upstream_changed");
+            if before != after {
+                flag("package_metadata_changed");
             }
         }
         ["versions", file]
@@ -570,35 +568,29 @@ fn inspect(
                 .is_some_and(naming::model::valid_version) =>
         {
             let (before, after) = record_sides(entry)?;
-            if let Some(after) = &after {
-                let overlay = |record: &serde_json::Map<String, serde_json::Value>| {
-                    record
-                        .get("build")
-                        .and_then(|b| b.get("kind"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("overlay")
-                };
-                if overlay(after) && before != Some(after) {
-                    flag("overlay_changed");
+            match (before, after) {
+                (_, None) => {
+                    change.version_deleted = true;
+                    reasons.push(Reason::path("version_deleted", &entry.path));
                 }
-                if after
-                    .get("patches")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|p| !p.is_empty())
-                    && before.as_ref().and_then(|b| b.get("patches")) != after.get("patches")
-                {
-                    flag("patches_changed");
+                (Some(before), Some(after)) => {
+                    if before != after {
+                        flag("existing_version_changed");
+                    }
+                    if before.get("source") != after.get("source") {
+                        change.source_changed = true;
+                        reasons.push(Reason::path("existing_source_changed", &entry.path));
+                    }
                 }
-                change.source_changed = before
-                    .as_ref()
-                    .is_some_and(|before| before.get("source") != after.get("source"));
-                if change.source_changed {
-                    reasons.push(Reason::path("existing_source_changed", &entry.path));
+                (None, Some(after)) => {
+                    if after
+                        .get("patches")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|p| !p.is_empty())
+                    {
+                        flag("patches_changed");
+                    }
                 }
-            }
-            change.version_deleted = after.is_none();
-            if change.version_deleted {
-                reasons.push(Reason::path("version_deleted", &entry.path));
             }
         }
         ["patches", file] if file.ends_with(".patch") => flag("patches_changed"),

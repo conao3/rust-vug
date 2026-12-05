@@ -4,17 +4,24 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
-use vug::starlark::{identifier, lowercase_hex, read_beneath, relative, sha256};
+use vug::starlark::{lowercase_hex, read_beneath, relative, sha256};
 
 use crate::declaration::{Visibility, check, output_name, set};
+use crate::evaluate::record as evaluate_record;
 use crate::naming::model;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Package {
+pub struct Package {
     schema_version: u32,
     name: String,
     license: String,
+    pub visibility: Visibility,
+    reason: Reason,
+    pub recipe: String,
+    pub nix_system: String,
+    pub nix_attribute: Vec<String>,
+    pub outputs: Vec<String>,
     upstream: Upstream,
 }
 
@@ -27,36 +34,15 @@ struct Upstream {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+pub struct Record {
     schema_version: u32,
-    version: String,
-    build: Build,
-    source: Option<Source>,
+    pub version: String,
+    pub nixpkgs_rev: String,
+    pub source: Source,
     #[serde(default)]
     dependencies: Dependencies,
     #[serde(default)]
     patches: Vec<Patch>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-enum Build {
-    NixOutput {
-        nix_system: String,
-        nixpkgs_rev: String,
-        nix_attribute: Vec<String>,
-        outputs: Vec<String>,
-    },
-    Overlay {
-        visibility: Visibility,
-        reason: Reason,
-        recipe: Recipe,
-        overlay: String,
-        nix_system: String,
-        nixpkgs_rev: String,
-        nix_attribute: Vec<String>,
-        outputs: Vec<String>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -70,15 +56,8 @@ enum Reason {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Recipe {
-    UnpackElf,
-    NixPackage,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Source {
+pub struct Source {
     url: String,
     #[serde(default)]
     rev: Option<String>,
@@ -146,7 +125,25 @@ fn matches_prefix(value: &Url, prefix: &Url) -> bool {
                 .is_some_and(|p| p.starts_with('/')))
 }
 
-fn read_package(root: &Path, package: &Path) -> Result<Package, String> {
+fn recipe_file(recipe: &str) -> bool {
+    let Some(file) = recipe
+        .strip_prefix("recipes/")
+        .filter(|file| file.ends_with(".nix"))
+    else {
+        return false;
+    };
+    file.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && !file.contains("..")
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+._-".contains(&b))
+}
+
+fn read_package(
+    root: &Path,
+    package: &Path,
+    private_ok: bool,
+) -> Result<(Package, Option<Vec<u8>>), String> {
     let path = package.join("package.star");
     let name = package
         .file_name()
@@ -156,7 +153,7 @@ fn read_package(root: &Path, package: &Path) -> Result<Package, String> {
         model::valid_name(name) && Path::new(&model::package_dir(name)) == package,
         || "package directory does not match its canonical shard/name".into(),
     )?;
-    let evaluated = crate::evaluate::record(root, package, &path, "PACKAGE")?;
+    let evaluated = evaluate_record(root, package, &path, "PACKAGE")?;
     let mut metadata: Package =
         serde_json::from_value(evaluated.value).map_err(|e| e.to_string())?;
     check(
@@ -177,7 +174,28 @@ fn read_package(root: &Path, package: &Path) -> Result<Package, String> {
         || "invalid package metadata".into(),
     )?;
     set(&mut metadata.upstream.sources, "upstream.sources")?;
-    Ok(metadata)
+    check(
+        private_ok
+            || (metadata.visibility == Visibility::Public && metadata.reason != Reason::Private),
+        || "public registry cannot contain private packages".into(),
+    )?;
+    check(
+        metadata.nix_system == "x86_64-linux"
+            && !metadata.nix_attribute.is_empty()
+            && metadata.nix_attribute.iter().all(|s| !s.is_empty())
+            && !metadata.outputs.is_empty()
+            && metadata.outputs.iter().all(|name| output_name(name)),
+        || "invalid Nix system, attribute or outputs".into(),
+    )?;
+    set(&mut metadata.outputs, "outputs")?;
+    let recipe = match metadata.recipe.as_str() {
+        "nix-package" => None,
+        "unpack-elf" if metadata.outputs == ["out"] => None,
+        "unpack-elf" => return Err("unpack-elf requires exactly the out output".into()),
+        recipe if recipe_file(recipe) => Some(read_beneath(root, Path::new(recipe), 1024 * 1024)?),
+        _ => return Err("invalid package recipe".into()),
+    };
+    Ok((metadata, recipe))
 }
 
 fn read_record(
@@ -185,7 +203,6 @@ fn read_record(
     package: &Path,
     path: &Path,
     metadata: &Package,
-    private_ok: bool,
 ) -> Result<Record, String> {
     let name = path
         .file_stem()
@@ -195,78 +212,34 @@ fn read_record(
         model::valid_version(name) && path == Path::new(&model::version_path(&metadata.name, name)),
         || "invalid version filename".into(),
     )?;
-    let evaluated = crate::evaluate::record(root, package, path, "RECORD")?;
+    let evaluated = evaluate_record(root, package, path, "RECORD")?;
     let mut record: Record = serde_json::from_value(evaluated.value).map_err(|e| e.to_string())?;
     check(record.schema_version == 1 && record.version == name, || {
         "version/schema does not match record path".into()
     })?;
-    let (system, rev, attribute, outputs) = match &mut record.build {
-        Build::NixOutput {
-            nix_system,
-            nixpkgs_rev,
-            nix_attribute,
-            outputs,
-        } => {
-            check(
-                record.source.is_none()
-                    && record.patches.is_empty()
-                    && record.dependencies.build.is_empty()
-                    && record.dependencies.run.is_empty(),
-                || "nix-output records cannot declare source, patches or dependencies".into(),
-            )?;
-            (nix_system, nixpkgs_rev, nix_attribute, outputs)
-        }
-        Build::Overlay {
-            visibility,
-            reason,
-            overlay,
-            nix_system,
-            nixpkgs_rev,
-            nix_attribute,
-            outputs,
-            ..
-        } => {
-            let source = record
-                .source
-                .as_ref()
-                .ok_or("overlay must declare a fixed source")?;
-            let url = source_url(&source.url).ok_or("invalid source URL")?;
-            check(
-                (private_ok || (*visibility == Visibility::Public && *reason != Reason::Private))
-                    && identifier(overlay),
-                || "public registry cannot contain private records or invalid overlay IDs".into(),
-            )?;
-            check(
-                lowercase_hex(&source.sha256, 64)
-                    && match (url.scheme(), source.rev.as_deref()) {
-                        ("https", None) => true,
-                        ("git+ssh", Some(rev)) => lowercase_hex(rev, 40),
-                        _ => false,
-                    },
-                || "invalid fixed source".into(),
-            )?;
-            check(
-                metadata
-                    .upstream
-                    .sources
-                    .iter()
-                    .filter_map(|base| source_url(base))
-                    .any(|base| matches_prefix(&url, &base)),
-                || "source URL outside declared upstream prefixes".into(),
-            )?;
-            (nix_system, nixpkgs_rev, nix_attribute, outputs)
-        }
-    };
+    check(lowercase_hex(&record.nixpkgs_rev, 40), || {
+        "invalid nixpkgs revision".into()
+    })?;
+    let source = &record.source;
+    let url = source_url(&source.url).ok_or("invalid source URL")?;
     check(
-        system == "x86_64-linux"
-            && lowercase_hex(rev, 40)
-            && !attribute.is_empty()
-            && attribute.iter().all(|s| !s.is_empty())
-            && !outputs.is_empty()
-            && outputs.iter().all(|name| output_name(name)),
-        || "invalid Nix attribute, revision or output".into(),
+        lowercase_hex(&source.sha256, 64)
+            && match (url.scheme(), source.rev.as_deref()) {
+                ("https", None) => true,
+                ("git+ssh", Some(rev)) => lowercase_hex(rev, 40),
+                _ => false,
+            },
+        || "invalid fixed source".into(),
     )?;
-    set(outputs, "outputs")?;
+    check(
+        metadata
+            .upstream
+            .sources
+            .iter()
+            .filter_map(|base| source_url(base))
+            .any(|base| matches_prefix(&url, &base)),
+        || "source URL outside declared upstream prefixes".into(),
+    )?;
     for list in [&mut record.dependencies.build, &mut record.dependencies.run] {
         check(
             list.iter()
@@ -309,14 +282,21 @@ fn entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
 }
 
 fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
-    let mut overlays = BTreeSet::new();
+    let packages_dir = root.join("packages");
+    if root.is_dir()
+        && fs::symlink_metadata(&packages_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let mut packages = BTreeSet::new();
     let mut dependencies = Vec::new();
-    for shard in entries(&root.join("packages"))? {
+    for shard in entries(&packages_dir)? {
         for package in entries(&shard.path())? {
             let absolute = package.path();
             let package = absolute.strip_prefix(root).map_err(|e| e.to_string())?;
-            let metadata = match read_package(root, package) {
-                Ok(metadata) => metadata,
+            let metadata = match read_package(root, package, false) {
+                Ok((metadata, _)) => metadata,
                 Err(e) => {
                     report
                         .errors
@@ -324,6 +304,7 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
                     continue;
                 }
             };
+            packages.insert(metadata.name.clone());
             report.packages += 1;
             report.evaluated.insert(
                 package.join("package.star"),
@@ -338,16 +319,13 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
                         .push(format!("{}: expected .star record", path.display()));
                     continue;
                 }
-                match read_record(root, package, &path, &metadata, false) {
+                match read_record(root, package, &path, &metadata) {
                     Ok(record) => {
                         report.versions += 1;
                         report.evaluated.insert(
                             path.clone(),
                             serde_json::to_value(&record).map_err(|e| e.to_string())?,
                         );
-                        if matches!(record.build, Build::Overlay { .. }) {
-                            overlays.insert(metadata.name.clone());
-                        }
                         dependencies.extend(
                             record
                                 .dependencies
@@ -363,9 +341,9 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
         }
     }
     for (path, dep) in dependencies {
-        if !overlays.contains(&dep) {
+        if !packages.contains(&dep) {
             report.errors.push(format!(
-                "{}: unknown overlay dependency {dep}",
+                "{}: unknown package dependency {dep}",
                 path.display()
             ));
         }
@@ -373,14 +351,20 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
-/// The validated record `name`@`version` of an overlay registry checkout,
-/// with the absolute path of each declared patch.
+pub struct OverlayRecord {
+    pub package: Package,
+    pub record: Record,
+    pub recipe: Option<(PathBuf, String)>,
+    pub patches: Vec<(PathBuf, String)>,
+}
+
+/// Read a validated overlay and the pinned paths of its custom recipe and patches.
 pub fn overlay_record(
     root: &Path,
     name: &str,
     version: &str,
     private_ok: bool,
-) -> Result<(serde_json::Value, Vec<(PathBuf, String)>), String> {
+) -> Result<OverlayRecord, String> {
     check(
         model::valid_name(name) && model::valid_version(version),
         || "invalid overlay record name or version".into(),
@@ -391,8 +375,18 @@ pub fn overlay_record(
         .and_then(Path::parent)
         .ok_or("invalid record path")?
         .to_owned();
-    let metadata = read_package(root, &package)?;
-    let record = read_record(root, &package, &path, &metadata, private_ok)?;
+    let (metadata, recipe) = read_package(root, &package, private_ok)?;
+    let record = read_record(root, &package, &path, &metadata)?;
+    for dep in record
+        .dependencies
+        .build
+        .iter()
+        .chain(&record.dependencies.run)
+    {
+        read_package(root, Path::new(&model::package_dir(dep)), private_ok)
+            .map_err(|e| format!("invalid package dependency {dep}: {e}"))?;
+    }
+    let recipe = recipe.map(|bytes| (root.join(&metadata.recipe), sha256(&bytes)));
     let patches = record
         .patches
         .iter()
@@ -403,10 +397,12 @@ pub fn overlay_record(
             )
         })
         .collect();
-    Ok((
-        serde_json::to_value(&record).map_err(|e| e.to_string())?,
+    Ok(OverlayRecord {
+        package: metadata,
+        record,
+        recipe,
         patches,
-    ))
+    })
 }
 
 pub fn check_tree(root: &Path) -> Report {
@@ -424,7 +420,100 @@ pub fn check_tree(root: &Path) -> Report {
 
 #[cfg(test)]
 mod tests {
-    use super::source_url;
+    use super::*;
+    use serde_json::json;
+
+    fn metadata(name: &str, recipe: &str) -> serde_json::Value {
+        json!({
+            "schema_version": 1, "name": name, "license": "MIT",
+            "visibility": "public", "reason": "upstream-binary", "recipe": recipe,
+            "nix_system": "x86_64-linux", "nix_attribute": [name], "outputs": ["out"],
+            "upstream": {"sources": ["https://example.org/releases"]},
+        })
+    }
+
+    fn write_package(root: &Path, package: &serde_json::Value) -> PathBuf {
+        let path = root.join(model::package_dir(package["name"].as_str().unwrap()));
+        fs::create_dir_all(path.join("versions")).unwrap();
+        fs::write(path.join("package.star"), format!("PACKAGE = {package}\n")).unwrap();
+        path
+    }
+
+    fn write_version(package: &Path, record: &serde_json::Value) {
+        fs::write(
+            package.join("versions/1.star"),
+            format!("RECORD = {record}\n"),
+        )
+        .unwrap();
+    }
+
+    fn version() -> serde_json::Value {
+        json!({
+            "schema_version": 1, "version": "1",
+            "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+            "source": {"url": "https://example.org/releases/demo-1.deb", "sha256": "a".repeat(64)},
+        })
+    }
+
+    #[test]
+    fn custom_recipes_must_be_regular_files_under_the_recipe_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("recipes")).unwrap();
+        let recipe_path = root.join("recipes/demo.nix");
+        let recipe = b"{ pkgs, prev, patches, src, version }: prev";
+        let package = write_package(root, &metadata("demo", "recipes/demo.nix"));
+        write_version(&package, &version());
+
+        assert!(!check_tree(root).errors.is_empty());
+        fs::write(&recipe_path, recipe).unwrap();
+        assert!(check_tree(root).errors.is_empty());
+        assert_eq!(
+            overlay_record(root, "demo", "1", false).unwrap().recipe,
+            Some((recipe_path.clone(), sha256(recipe)))
+        );
+
+        fs::rename(&recipe_path, root.join("target.nix")).unwrap();
+        std::os::unix::fs::symlink("../target.nix", &recipe_path).unwrap();
+        assert!(!check_tree(root).errors.is_empty());
+        for recipe in [
+            "recipes/../target.nix",
+            "recipes/sub/demo.nix",
+            "recipes/demo..nix",
+        ] {
+            write_package(root, &metadata("demo", recipe));
+            assert!(check_tree(root).errors[0].contains("invalid package recipe"));
+        }
+    }
+
+    #[test]
+    fn records_require_declared_dependencies_and_a_public_package_for_check_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut meta = metadata("demo", "unpack-elf");
+        let package = write_package(root, &meta);
+        let mut record = version();
+        record["dependencies"] = json!({"run": ["helper"]});
+        write_version(&package, &record);
+        assert!(check_tree(root).errors[0].contains("unknown package dependency helper"));
+        assert!(overlay_record(root, "demo", "1", false).is_err());
+
+        write_package(root, &metadata("helper", "nix-package"));
+        assert!(check_tree(root).errors.is_empty());
+        assert!(overlay_record(root, "demo", "1", false).is_ok());
+
+        for (visibility, reason) in [("public", "private"), ("private", "fast-lane")] {
+            meta["visibility"] = json!(visibility);
+            meta["reason"] = json!(reason);
+            write_package(root, &meta);
+            assert!(
+                check_tree(root).errors[0]
+                    .contains("public registry cannot contain private packages")
+            );
+            assert!(overlay_record(root, "demo", "1", false).is_err());
+            assert!(overlay_record(root, "demo", "1", true).is_ok());
+        }
+    }
 
     #[test]
     fn source_urls_admit_only_plain_rfc3986_characters() {

@@ -864,3 +864,99 @@ fn reload_keeps_the_start_command_and_does_not_fall_back_to_restart() {
     assert!(log.contains("--job-mode=fail reload -- vug-demo.service"));
     assert!(!log.contains("--job-mode=fail restart"));
 }
+
+#[test]
+fn record_lock_rejects_a_custom_recipe_outside_the_pinned_registry_digest() {
+    let f = Fixture::new();
+    let registry = f.path("registry");
+    let paths = [
+        (".gitignore", "recipes/\n"),
+        (
+            "packages/de/demo/package.star",
+            r#"PACKAGE = {
+    "schema_version": 1, "name": "demo", "license": "MIT",
+    "visibility": "public", "reason": "missing", "recipe": "recipes/demo.nix",
+    "nix_system": "x86_64-linux", "nix_attribute": ["demo"], "outputs": ["out"],
+    "upstream": {"sources": ["https://example.org/demo/"]},
+}
+"#,
+        ),
+        (
+            "packages/de/demo/versions/1.star",
+            r#"RECORD = {
+    "schema_version": 1, "version": "1",
+    "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+    "source": {"url": "https://example.org/demo/1.tar.gz",
+               "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+}
+"#,
+        ),
+    ];
+    let mut hashes = std::collections::BTreeMap::new();
+    for (path, content) in paths {
+        let full = registry.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+        hashes.insert(path, vug::starlark::sha256(content.as_bytes()));
+    }
+    fs::create_dir(registry.join("recipes")).unwrap();
+    fs::write(
+        registry.join("recipes/demo.nix"),
+        "{ pkgs, prev, patches, src, version }: prev",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&registry)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "Fixture", "--no-gpg-sign"]);
+    let registry_rev = git(&["rev-parse", "HEAD"]);
+    let registry_digest = digest(&hashes).unwrap();
+    let declaration = f.path("vug.star");
+    let text = fs::read_to_string(&declaration).unwrap();
+    let overlay = format!(
+        r#"        "overlays": [{{"id": "exceptions", "visibility": "public", "registry_rev": "{registry_rev}", "digest": "{registry_digest}"}}],
+        "packages": {{"demo": {{"attr": ["demo"], "outputs": ["out"], "overlay": "exceptions", "record": "demo", "version": "1"}}}},
+"#
+    );
+    fs::write(
+        &declaration,
+        text.replace("    }\n", &format!("{overlay}    }}\n")),
+    )
+    .unwrap();
+    let mut key = f.key.to_bytes().to_vec();
+    key.extend_from_slice(f.key.verifying_key().as_bytes());
+    let secret = f.path("signing-key");
+    fs::write(
+        &secret,
+        format!("fixture-lock:{}\n", BASE64_STANDARD.encode(key)),
+    )
+    .unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = f.cmd(&[
+        "record",
+        "lock",
+        "--signing-key",
+        "signing-key",
+        "--registry",
+        "exceptions=registry",
+    ]);
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("recipe for demo is not pinned by the registry digest")
+    );
+}

@@ -3,13 +3,30 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+const PACKAGE_PATH: &str = "packages/he/hello/package.star";
+const PACKAGE: &str = r#"{
+  "schema_version": 1, "name": "hello", "license": "GPL-3.0-or-later",
+  "visibility": "public", "reason": "fast-lane", "recipe": "recipes/hello.nix",
+  "nix_system": "x86_64-linux", "nix_attribute": ["hello"], "outputs": ["out"],
+  "upstream": {"sources": ["https://example.org/dist/"]}
+}"#;
 const VERSION_PATH: &str = "packages/he/hello/versions/1.star";
 const VERSION: &str = r#"{
   "schema_version": 1,
   "version": "1",
-  "build": {"kind": "nix-output", "nix_system": "x86_64-linux",
-            "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567", "nix_attribute": ["hello"], "outputs": ["out"]}
+  "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+  "source": {"url": "https://example.org/dist/hello-1.tar.gz",
+             "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 }"#;
+const PACKAGE_CHECKS: [(u8, &str); 7] = [
+    (1, "hello"),
+    (3, "hello"),
+    (4, "hello"),
+    (5, "hello"),
+    (6, "hello"),
+    (7, "hello"),
+    (8, "hello"),
+];
 
 fn request(path: &str, before: Value, after: Value, targets: &[(u8, &str)]) -> Value {
     let identity = json!({
@@ -43,8 +60,7 @@ fn blob(text: &str) -> Value {
 }
 
 fn version_request(before: Value, after: Value) -> Value {
-    let targets = [1, 3, 4, 5, 6, 7, 8].map(|check| (check, "hello"));
-    request(VERSION_PATH, before, after, &targets)
+    request(VERSION_PATH, before, after, &PACKAGE_CHECKS)
 }
 
 fn decide(request: &Value) -> Value {
@@ -69,25 +85,32 @@ fn assert_verdict(request: &Value, class: &str, scope: &str, decision: &str) -> 
 }
 
 #[test]
-fn classifies_package_additions_and_compares_normalized_source() {
+fn new_version_of_an_approved_package_auto_merges_with_all_checks_passed() {
     assert_verdict(
         &version_request(Value::Null, blob(VERSION)),
         "record_change",
         "passed",
         "auto_merge",
     );
-    let mut source: Value = serde_json::from_str(VERSION).unwrap();
-    source["source"] = json!({"url": "https://example.org/dist/hello-1.tar.gz"});
-    let source = source.to_string();
-    let changed = source.replace("example.org", "mirror.example.org");
-    for (before, after, reason) in [
-        (blob(&source), blob(&changed), "existing_source_changed"),
-        (blob(VERSION), Value::Null, "version_deleted"),
+}
+
+#[test]
+fn version_deletion_modification_and_new_patch_inputs_require_approval() {
+    let mut patched = blob(VERSION);
+    patched["evaluated"]["patches"] = json!([{"file": "fix.patch", "sha256": "b".repeat(64)}]);
+    for (before, after, codes) in [
         (
             blob(VERSION),
-            blob(&VERSION.replace("nix-output", "overlay")),
-            "overlay_changed",
+            blob(&VERSION.replace("example.org", "mirror.example.org")),
+            vec!["existing_source_changed", "existing_version_changed"],
         ),
+        (blob(VERSION), Value::Null, vec!["version_deleted"]),
+        (
+            blob(VERSION),
+            blob(&VERSION.replace("0123", "abcd")),
+            vec!["existing_version_changed"],
+        ),
+        (Value::Null, patched, vec!["patches_changed"]),
     ] {
         let report = assert_verdict(
             &version_request(before, after),
@@ -97,9 +120,53 @@ fn classifies_package_additions_and_compares_normalized_source() {
         );
         assert_eq!(
             report["Reasons"],
-            json!([{"Code": reason, "Path": VERSION_PATH}])
+            json!(
+                codes
+                    .iter()
+                    .map(|code| json!({"Code": code, "Path": VERSION_PATH}))
+                    .collect::<Vec<_>>()
+            )
         );
     }
+}
+
+#[test]
+fn package_metadata_addition_modification_and_deletion_require_approval() {
+    for (before, after) in [
+        (Value::Null, blob(PACKAGE)),
+        (
+            blob(PACKAGE),
+            blob(&PACKAGE.replace("GPL-3.0-or-later", "MIT")),
+        ),
+        (blob(PACKAGE), Value::Null),
+    ] {
+        let report = assert_verdict(
+            &request(PACKAGE_PATH, before, after, &PACKAGE_CHECKS),
+            "approval_change",
+            "requires_approval",
+            "requires_approval",
+        );
+        assert_eq!(
+            report["Reasons"],
+            json!([{"Code": "package_metadata_changed", "Path": PACKAGE_PATH}])
+        );
+    }
+}
+
+#[test]
+fn changing_a_recipe_requires_repository_approval() {
+    let path = "recipes/hello.nix";
+    let side = json!({"mode": "100644"});
+    let report = assert_verdict(
+        &request(path, side.clone(), side, &[(1, ".")]),
+        "repository_change",
+        "requires_approval",
+        "requires_approval",
+    );
+    assert_eq!(
+        report["Reasons"],
+        json!([{"Code": "outside_packages", "Path": path}])
+    );
 }
 
 #[test]

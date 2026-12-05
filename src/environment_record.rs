@@ -23,6 +23,7 @@ use crate::environment_lock::{
     Attribute, ClosureEntry, Eval, FhsMapping, FhsProfile, Lock, Tool, Trust, open_owned,
     store_path,
 };
+use crate::registry::OverlayRecord;
 
 #[derive(Args)]
 pub struct LockArgs {
@@ -70,14 +71,14 @@ let
     let
       k = builtins.head path;
       rest = builtins.tail path;
-      next = base:
-        if rest == [ ] then make final base
-        else applyAt final base rest make;
+      next = attrs:
+        if rest == [ ] then make final (attrs.${k} or null)
+        else applyAt final (attrs.${k} or { }) rest make;
     in
     if set ? overrideScope then
-      set.overrideScope (_sfinal: sprev: { ${k} = next sprev.${k}; })
+      set.overrideScope (_sfinal: sprev: { ${k} = next sprev; })
     else
-      set // { ${k} = next set.${k}; };
+      set // { ${k} = next set; };
   recipe = pkgs: prev: r:
     let
       src =
@@ -87,7 +88,12 @@ let
           pkgs.fetchurl { inherit (r.source) url sha256; };
       patches = map (p: builtins.path { inherit (p) path sha256; recursive = false; }) r.patches;
     in
-    if r.recipe == "nix-package" then
+    if r.recipe_path != null then
+      (import (builtins.path { path = r.recipe_path; sha256 = r.recipe_sha256; recursive = false; })) {
+        inherit pkgs prev patches src;
+        inherit (r) version;
+      }
+    else if r.recipe == "nix-package" then
       prev.overrideAttrs (old: {
         inherit (r) version;
         inherit src;
@@ -111,8 +117,8 @@ let
     in
     {
       ${head} =
-        if rest == [ ] then recipe final prev.${head} r
-        else applyAt final prev.${head} rest (pkgs: old: recipe pkgs old r);
+        if rest == [ ] then recipe final (prev.${head} or null) r
+        else applyAt final (prev.${head} or { }) rest (pkgs: old: recipe pkgs old r);
     }
   ) (request.overlay_packages or [ ]));
   redistributable = drv: builtins.all (l: l.redistributable or l.free or true) (lib.toList (drv.meta.license or [ ]));
@@ -256,12 +262,10 @@ fn overlay_packages(declaration: &Declaration, registries: &[String]) -> Result<
     overlay_packages_with(declaration, registries, crate::registry::overlay_record)
 }
 
-type Patches = Vec<(PathBuf, String)>;
-
 fn overlay_packages_with(
     declaration: &Declaration,
     registries: &[String],
-    read: impl Fn(&Path, &str, &str, bool) -> Result<(Value, Patches), String>,
+    read: impl Fn(&Path, &str, &str, bool) -> Result<OverlayRecord, String>,
 ) -> Result<Vec<Value>, E> {
     let mut dirs = BTreeMap::new();
     for value in registries {
@@ -288,36 +292,50 @@ fn overlay_packages_with(
         let dir = dirs
             .get(overlay_id)
             .ok_or_else(|| Failure::invalid(format!("--registry {overlay_id}=DIR is required")))?;
-        if registry_digest(dir, &overlay.registry_rev)? != overlay.digest {
+        let files = registry_files(dir, &overlay.registry_rev)?;
+        if digest(&files).map_err(Failure::invalid)? != overlay.digest {
             return Err(Failure::invalid(format!(
                 "registry {overlay_id} does not match its declared revision and digest"
             )));
         }
-        let (record, patches) = read(
+        let OverlayRecord {
+            package: metadata,
+            record,
+            recipe,
+            patches,
+        } = read(
             dir,
             package.record.as_deref().unwrap_or_default(),
             package.version.as_deref().unwrap_or_default(),
             overlay.visibility == crate::declaration::Visibility::Private,
         )
         .map_err(|e| Failure::invalid(format!("overlay record for {id}: {e}")))?;
-        let build = &record["build"];
-        if build["kind"] != "overlay"
-            || build["nix_system"] != declaration.profile.system.as_str()
-            || build["nixpkgs_rev"] != declaration.nixpkgs.rev.as_str()
-            || build["nix_attribute"] != json!(package.attr)
-            || build["outputs"] != json!(package.outputs)
-            || (build["visibility"] == "private"
+        if metadata.nix_system != declaration.profile.system
+            || record.nixpkgs_rev != declaration.nixpkgs.rev
+            || metadata.nix_attribute != package.attr
+            || metadata.outputs != package.outputs
+            || (metadata.visibility == crate::declaration::Visibility::Private
                 && overlay.visibility != crate::declaration::Visibility::Private)
         {
             return Err(Failure::invalid(format!(
                 "overlay record for {id} does not match the declared package"
             )));
         }
+        if let Some((_, sha256)) = &recipe
+            && files.get(&metadata.recipe) != Some(sha256)
+        {
+            return Err(Failure::invalid(format!(
+                "recipe for {id} is not pinned by the registry digest"
+            )));
+        }
+        let (recipe_path, recipe_sha256) = recipe.unzip();
         records.push(json!({
             "attr": package.attr,
-            "version": record["version"],
-            "recipe": build["recipe"],
-            "source": record["source"],
+            "version": record.version,
+            "recipe": metadata.recipe,
+            "recipe_path": recipe_path,
+            "recipe_sha256": recipe_sha256,
+            "source": record.source,
             "patches": patches
                 .iter()
                 .map(|(path, sha256)| json!({"path": path, "sha256": sha256}))
@@ -327,9 +345,8 @@ fn overlay_packages_with(
     Ok(records)
 }
 
-/// SHA-256 over the RFC 8785 JSON map of every tracked file's SHA-256 in a
-/// clean checkout of `rev`.
-fn registry_digest(dir: &Path, rev: &str) -> Result<String, E> {
+/// Map each tracked file to its SHA-256 in a clean checkout of `rev`.
+fn registry_files(dir: &Path, rev: &str) -> Result<BTreeMap<String, String>, E> {
     let git = |args: &[&str]| -> Result<Vec<u8>, E> {
         let output = Command::new("git")
             .arg("-C")
@@ -363,7 +380,7 @@ fn registry_digest(dir: &Path, rev: &str) -> Result<String, E> {
         let bytes = std::fs::read(dir.join(&name)).map_err(Failure::io)?;
         files.insert(name, vug::starlark::sha256(&bytes));
     }
-    digest(&json!(files)).map_err(Failure::invalid)
+    Ok(files)
 }
 
 /// Downloads the locked closure into the CI store without building anything.
@@ -879,26 +896,42 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    fn overlay_registry(dir: &Path) -> String {
+    const CUSTOM_RECIPE: &str = r#"
+{ pkgs, prev, patches, src, version }:
+assert prev == null;
+assert patches == [ ] && src == "fixture source" && pkgs ? fetchurl;
+{ out.outPath = version; }
+"#;
+
+    fn overlay_registry(dir: &Path, attrs: &[&str]) -> String {
         let package = dir.join("packages/to/tool");
         std::fs::create_dir_all(package.join("versions")).unwrap();
+        std::fs::create_dir(dir.join("recipes")).unwrap();
+        std::fs::write(dir.join("recipes/tool.nix"), CUSTOM_RECIPE).unwrap();
+        std::fs::create_dir(package.join("patches")).unwrap();
+        let patch = b"fixture patch";
+        std::fs::write(package.join("patches/fix.patch"), patch).unwrap();
         std::fs::write(
             package.join("package.star"),
-            r#"PACKAGE = {"schema_version": 1, "name": "tool", "license": "MIT",
-           "upstream": {"sources": ["https://example.org/tool/"]}}
-"#,
+            format!(
+                "PACKAGE = {}\n",
+                json!({
+                    "schema_version": 1, "name": "tool", "license": "MIT",
+                    "visibility": "private", "reason": "private", "recipe": "recipes/tool.nix",
+                    "nix_system": "x86_64-linux", "nix_attribute": attrs, "outputs": ["out"],
+                    "upstream": {"sources": ["https://example.org/tool/"]},
+                })
+            ),
         )
         .unwrap();
         std::fs::write(
             package.join("versions/1.0.star"),
-            r#"RECORD = {"schema_version": 1, "version": "1.0",
-  "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-  "build": {"kind": "overlay", "visibility": "private", "reason": "private", "recipe": "unpack-elf",
-            "overlay": "team", "nix_system": "x86_64-linux",
-            "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
-            "nix_attribute": ["tool"], "outputs": ["out"]},
-  "patches": []}
-"#,
+            format!("RECORD = {}\n", json!({
+                "schema_version": 1, "version": "1.0",
+                "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+                "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "a".repeat(64)},
+                "patches": [{"file": "fix.patch", "sha256": vug::starlark::sha256(patch)}],
+            })),
         )
         .unwrap();
         let git = |args: &[&str]| {
@@ -927,8 +960,8 @@ mod tests {
     #[test]
     fn overlay_packages_resolve_through_the_pinned_registry() {
         let dir = tempfile::tempdir().unwrap();
-        let rev = overlay_registry(dir.path());
-        let digest = registry_digest(dir.path(), &rev).unwrap();
+        let rev = overlay_registry(dir.path(), &["tool"]);
+        let digest = digest(&registry_files(dir.path(), &rev).unwrap()).unwrap();
         let declare = |digest: &str| {
             let mut value = serde_json::to_value(declaration()).unwrap();
             value["overlays"] = json!([{"id": "team", "visibility": "private",
@@ -938,29 +971,21 @@ mod tests {
             Declaration::parse(value).unwrap()
         };
         let registry = [format!("team={}", dir.path().display())];
-        // The test binary cannot run the Starlark evaluator, so the record is
-        // read as `registry::overlay_record` would return it.
-        let read = |root: &Path, name: &str, version: &str, private: bool| {
-            assert!(root.join("packages/to/tool/versions/1.0.star").exists() && private);
-            assert_eq!((name, version), ("tool", "1.0"));
-            Ok((
-                json!({"version": "1.0",
-                       "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "a".repeat(64)},
-                       "build": {"kind": "overlay", "visibility": "private", "recipe": "unpack-elf",
-                                 "nix_system": "x86_64-linux",
-                                 "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
-                                 "nix_attribute": ["tool"], "outputs": ["out"]}}),
-                vec![(
-                    root.join("packages/to/tool/patches/fix.patch"),
-                    "b".repeat(64),
-                )],
-            ))
-        };
-        let overlay_packages = |d: &Declaration, r: &[String]| overlay_packages_with(d, r, read);
         let records = overlay_packages(&declare(&digest), &registry).unwrap();
-        assert_eq!(records[0]["patches"][0]["sha256"], "b".repeat(64));
+        assert_eq!(
+            records[0]["patches"][0]["sha256"],
+            vug::starlark::sha256(b"fixture patch")
+        );
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["recipe"], "unpack-elf");
+        assert_eq!(records[0]["recipe"], "recipes/tool.nix");
+        assert_eq!(
+            records[0]["recipe_path"],
+            json!(dir.path().join("recipes/tool.nix"))
+        );
+        assert_eq!(
+            records[0]["recipe_sha256"],
+            vug::starlark::sha256(CUSTOM_RECIPE.as_bytes())
+        );
         assert_eq!(
             records[0]["source"]["url"],
             "https://example.org/tool/tool-1.0.tar.gz"
@@ -968,38 +993,27 @@ mod tests {
         assert!(overlay_packages(&declare(&"0".repeat(64)), &registry).is_err());
         assert!(overlay_packages(&declare(&digest), &[]).is_err());
         std::fs::write(dir.path().join("stray"), "x").unwrap();
-        assert!(registry_digest(dir.path(), &rev).is_err());
+        assert!(registry_files(dir.path(), &rev).is_err());
     }
 
     #[test]
     fn a_nested_overlay_attribute_passes_through_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        let rev = overlay_registry(dir.path());
-        let digest = registry_digest(dir.path(), &rev).unwrap();
+        let rev = overlay_registry(dir.path(), &["python3Packages", "tool"]);
+        let digest = digest(&registry_files(dir.path(), &rev).unwrap()).unwrap();
         let mut value = serde_json::to_value(declaration()).unwrap();
         value["overlays"] = json!([{"id": "team", "visibility": "private",
                                     "registry_rev": rev, "digest": digest}]);
         value["packages"]["tool"] = json!({"attr": ["python3Packages", "tool"],
             "outputs": ["out"], "overlay": "team", "record": "tool", "version": "1.0"});
         let declaration = Declaration::parse(value).unwrap();
-        let read = |_: &Path, _: &str, _: &str, _: bool| {
-            Ok((
-                json!({"version": "1.0",
-                       "source": {"url": "https://example.org/tool/tool-1.0.tar.gz", "sha256": "a".repeat(64)},
-                       "build": {"kind": "overlay", "visibility": "private", "recipe": "nix-package",
-                                 "nix_system": "x86_64-linux",
-                                 "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
-                                 "nix_attribute": ["python3Packages", "tool"], "outputs": ["out"]}}),
-                vec![],
-            ))
-        };
         let registry = [format!("team={}", dir.path().display())];
-        let records = overlay_packages_with(&declaration, &registry, read).unwrap();
+        let records = overlay_packages(&declaration, &registry).unwrap();
         assert_eq!(records[0]["attr"], json!(["python3Packages", "tool"]));
     }
 
     #[test]
-    fn nested_overlay_rebinds_scope_siblings_in_pure_nix_eval() {
+    fn nested_overlay_rebinds_scope_siblings_in_nix_eval() {
         // Substitute a self-contained package set and request. The evaluator
         // still runs the production overlay, recipe, and output lookup.
         let fixture = r#"
@@ -1007,6 +1021,7 @@ let
   record = attr: version: {
     inherit attr version;
     recipe = "nix-package";
+    recipe_path = null;
     source = { url = "unused"; sha256 = "unused"; };
     patches = [ ];
   };
@@ -1056,6 +1071,71 @@ let
       in final;
   };
 "#;
+        let result = evaluate_fixture(fixture, "dummy://");
+        for (package, version) in [
+            ("leaf", "scoped"),
+            ("sibling", "scoped"),
+            ("nested", "nested"),
+            ("hello", "top"),
+        ] {
+            assert_eq!(result[package]["outputs"]["out"], version, "{result}");
+        }
+    }
+
+    #[test]
+    fn custom_recipes_supply_missing_top_level_and_nested_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = dir.path().join("custom.nix");
+        std::fs::write(&recipe, CUSTOM_RECIPE).unwrap();
+        let path = serde_json::to_string(&recipe).unwrap();
+        let sha256 = vug::starlark::sha256(CUSTOM_RECIPE.as_bytes());
+        let fixture = format!(
+            r#"
+let
+  record = attr: version: {{
+    inherit attr version;
+    recipe = "recipes/custom.nix";
+    recipe_path = {path};
+    recipe_sha256 = "{sha256}";
+    source = {{ url = "unused"; sha256 = "unused"; }};
+    patches = [ ];
+  }};
+  package = attr: {{ inherit attr; outputs = [ "out" ]; }};
+  request = {{
+    overlay_packages = [
+      (record [ "fresh" ] "top")
+      (record [ "freshScope" "sub" "leaf" ] "nested")
+      (record [ "scope" "leaf" ] "scoped")
+    ];
+    packages = {{
+      fresh = package [ "fresh" ];
+      nested = package [ "freshScope" "sub" "leaf" ];
+      scoped = package [ "scope" "leaf" ];
+    }};
+  }};
+  makeScope = attrs: attrs // {{
+    overrideScope = overlay: makeScope (attrs // overlay {{ }} attrs);
+  }};
+  base = {{
+    lib = {{
+      attrByPath = path: default: set: builtins.foldl' (set: key: set.${{key}} or default) set path;
+      toList = value: value;
+    }};
+    appendOverlays = overlays:
+      let
+        initial = {{ fetchurl = _: "fixture source"; scope = makeScope {{ }}; }};
+        final = builtins.foldl' (prev: overlay: prev // overlay final prev) initial overlays;
+      in final;
+  }};
+"#
+        );
+        let result = evaluate_fixture(&fixture, &format!("local?root={}", dir.path().display()));
+        for (package, version) in [("fresh", "top"), ("nested", "nested"), ("scoped", "scoped")] {
+            assert_eq!(result[package]["outputs"]["out"], version, "{result}");
+        }
+    }
+
+    fn evaluate_fixture(fixture: &str, store: &str) -> Value {
         let (_, evaluator) = NIX_EXPRESSION.split_once("  lib = base.lib;").unwrap();
         let expr = format!("{fixture}  lib = base.lib;{evaluator}");
         let output = Command::new(host::nix())
@@ -1063,8 +1143,9 @@ let
                 "--extra-experimental-features",
                 "nix-command",
                 "eval",
+                "--impure",
                 "--store",
-                "dummy://",
+                store,
                 "--json",
                 "--expr",
                 &expr,
@@ -1076,15 +1157,7 @@ let
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        for (package, version) in [
-            ("leaf", "scoped"),
-            ("sibling", "scoped"),
-            ("nested", "nested"),
-            ("hello", "top"),
-        ] {
-            assert_eq!(result[package]["outputs"]["out"], version, "{result}");
-        }
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 
     #[test]

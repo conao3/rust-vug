@@ -103,14 +103,12 @@ existing lock. The same inputs give a byte-identical lock.
 A package with `overlay` is read from the registry checkout passed as
 `--registry ID=DIR`: the checkout must be clean at the overlay's
 `registry_rev`, and `digest` is the SHA-256 of the RFC 8785 JSON object that
-maps every tracked file to its SHA-256. The record
-`packages/<shard>/<record>/versions/<version>.star` must match the package's
-system, nixpkgs revision, attribute (one name) and outputs; its recipe
-(`nix-package` overrides the nixpkgs package's source and patches,
-`unpack-elf` unpacks the source and patches its ELF files) is applied as a
-nixpkgs overlay at its full attribute path, overriding the derivation of the
-previous layer so packages evaluated from the overlaid set use it, and its
-outputs are resolved from the same caches.
+maps every tracked file to its SHA-256. The package metadata in
+`packages/<shard>/<record>/package.star` must match the system, attribute path,
+outputs and allowed visibility. The selected `versions/<version>.star`
+must match the nixpkgs revision. The [package recipe](record.md#package-metadata)
+is applied at its full nixpkgs attribute path so dependent packages evaluated
+from the overlaid set use it. Its outputs are resolved from the same caches.
 
 Before writing, the closure is substituted into the CI store (no builds) and
 every ELF file under `bin/` and `libexec/` of each locked output is checked as

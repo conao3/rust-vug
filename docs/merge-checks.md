@@ -27,9 +27,19 @@ The caller collects and supplies the complete Git diff, authenticates the policy
 
 ## Scope
 
-- `record_change` covers changes confined to recognized package, version and patch paths with regular nonexecutable files and no approval condition.
-- `approval_change` covers changes inside `packages/` that require review. This includes changing existing `source` or `upstream` metadata, deleting a version, touching a core package, changing an overlay or its patches, adding a nonstandard path, or using an executable file. For a newly added version the policy still requires Check 6, including its mandatory tests.
-- `repository_change` takes precedence if any path is outside `packages/`.
+- `record_change` covers recognized package paths with regular nonexecutable
+  files and no approval condition. This includes adding a version with no
+  patches under existing approved metadata and recipes. All required checks,
+  including build and tests, must pass for auto-merge.
+- `approval_change` covers adding, changing or deleting evaluated
+  `package.star` metadata (`package_metadata_changed`), changing evaluated
+  data for an existing version (`existing_version_changed`), deleting a
+  version (`version_deleted`), adding a version with patches or touching a
+  `patches/*.patch` file (`patches_changed`), touching a core package,
+  changing an unrecognized package path, or using an executable file.
+  Changing an existing version's source also reports `existing_source_changed`.
+- `repository_change` takes precedence if any path is outside `packages/`,
+  including `recipes/*.nix` and shared `lib/` modules. It requires approval.
 
 The scope check compares normalized Starlark values. Modes other than `100644` and `100755`, duplicate paths, and empty diffs fail the scope check. When Check 3 or 5 requires approval, a package-only diff is reported as `approval_change` and the independently computed `Scope` still shows the diff check's own result.
 
@@ -67,8 +77,8 @@ The policy is a JSON object with these fields.
 
 Use an empty object for a map with no entries. The policy publisher checks the fixed nixpkgs recipes and approved upstream repositories when assembling the policy.
 
-- **Check 3** verifies each affected version's source against both the candidate's declared source prefixes and the trusted set. The trusted set comes from the base package record or the fixed nixpkgs mapping for a new package, plus any explicitly approved source prefixes. HTTPS origin prefixes end in a slash. Matching compares the parsed host, effective port, and path prefix. A URL outside the candidate declarations fails. A URL declared only by the candidate requires approval.
-- **Check 4** fetches the approved source over HTTPS, computes SHA-256 from the response bytes, and compares it to the version record. Each redirect must match a trusted source prefix or an explicitly allowed redirect prefix. Downloads use public IP addresses, at most five redirects, a 30-second timeout per request including the body, and a 512 MiB limit per source. A hash mismatch or a redirect outside the approved prefixes fails. An unavailable download leaves the check incomplete.
+- **Check 3** verifies each affected version's source against both the candidate's declared source prefixes and the trusted set. The trusted set comes from the base package record or the fixed nixpkgs mapping for a new package, plus any explicitly approved source prefixes. Policy HTTPS origin prefixes end in a slash. Package source prefixes match at a path boundary. Matching compares the parsed host, effective port, and path prefix. A URL outside the candidate declarations fails. A URL declared only by the candidate requires approval.
+- **Check 4** fetches the approved source over HTTPS, computes SHA-256 from the response bytes, and compares it to the version record. Each redirect must match a trusted source prefix or an explicitly allowed redirect prefix. Downloads use public IP addresses, at most five redirects, 30-second DNS, connect, and response-header timeouts and a 120-second total timeout per request, and a 512 MiB limit per source. A hash mismatch or a redirect outside the approved prefixes fails. An unavailable download leaves the check incomplete.
 - **Check 5** compares candidate patch bytes with the file at a fixed nixpkgs or approved upstream commit. The associated upstream repository must cover a trusted source prefix. A patch outside the pinned origins requires approval. Different bytes at a pinned origin fail. An unavailable download leaves the check incomplete. Patch downloads use the same network restrictions, a fixed destination and an 8 MiB limit.
 
 The diff and the candidate's transitive Starlark imports determine the affected records. A changed version or version import selects its referenced patches. A changed patch selects versions that reference it. A changed package record or package-record import selects all its candidate versions. For shared module changes, include reported check targets outside the package diff in `decide-merge`'s `required_checks`. Check 4 runs after Check 3 passes for the package. Check 5 runs after Check 4 passes. A package without applicable inputs for a check passes that check when its prerequisites pass.

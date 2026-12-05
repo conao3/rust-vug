@@ -136,6 +136,8 @@ fn registry_allows_shared_modules_but_rejects_other_package_loads() {
         r#"
 load("//lib/license.star", "license")
 PACKAGE = {"schema_version": 1, "name": "hello", "license": license,
+           "visibility": "public", "reason": "fast-lane", "recipe": "nix-package",
+           "nix_system": "x86_64-linux", "nix_attribute": ["hello"], "outputs": ["out"],
            "upstream": {"sources": ["https://example.org/hello/"]}}
 "#,
     )
@@ -143,10 +145,10 @@ PACKAGE = {"schema_version": 1, "name": "hello", "license": license,
     fs::write(
         hello.join("versions/1.star"),
         r#"
-RECORD = {"schema_version": 1, "version": "1", "build": {
-    "kind": "nix-output", "nix_system": "x86_64-linux", "nix_attribute": ["hello"],
-    "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567", "outputs": ["out"],
-}}
+RECORD = {"schema_version": 1, "version": "1",
+    "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+    "source": {"url": "https://example.org/hello/1.tar.gz",
+               "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
 "#,
     )
     .unwrap();

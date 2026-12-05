@@ -221,3 +221,63 @@ fn policy_value_help_is_not_a_help_request() {
     ]);
     assert_eq!(output.status.code(), Some(254));
 }
+
+#[test]
+fn check_tree_accepts_an_empty_registry() {
+    let root = tempfile::tempdir().unwrap();
+    let args = [
+        "record",
+        "check-tree",
+        "--root",
+        root.path().to_str().unwrap(),
+    ];
+    let check = || {
+        let output = vug(&args);
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["Packages"], 0);
+        assert_eq!(report["Versions"], 0);
+    };
+    check();
+    std::fs::create_dir(root.path().join("packages")).unwrap();
+    check();
+}
+
+#[test]
+fn check_tree_rejects_nix_output_records() {
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("packages/he/hello");
+    std::fs::create_dir_all(package.join("versions")).unwrap();
+    std::fs::write(
+        package.join("package.star"),
+        r#"PACKAGE = {
+    "schema_version": 1, "name": "hello", "license": "GPL-3.0-or-later",
+    "visibility": "public", "reason": "fast-lane", "recipe": "nix-package",
+    "nix_system": "x86_64-linux", "nix_attribute": ["hello"], "outputs": ["out"],
+    "upstream": {"sources": ["https://example.org/hello/"]},
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("versions/1.star"),
+        r#"RECORD = {
+    "schema_version": 1, "version": "1",
+    "build": {
+        "kind": "nix-output", "nix_system": "x86_64-linux",
+        "nixpkgs_rev": "0123456789abcdef0123456789abcdef01234567",
+        "nix_attribute": ["hello"], "outputs": ["out"],
+    },
+}
+"#,
+    )
+    .unwrap();
+    let output = vug(&[
+        "record",
+        "check-tree",
+        "--root",
+        root.path().to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("unknown field `build`"));
+}

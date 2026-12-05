@@ -13,6 +13,10 @@ pub fn declaration(path: &Path, context: &Context) -> Result<Evaluation, String>
     })
 }
 
+#[cfg(test)]
+pub use starlark::record;
+
+#[cfg(not(test))]
 pub fn record(
     root: &Path,
     package: &Path,

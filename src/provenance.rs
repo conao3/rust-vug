@@ -66,7 +66,7 @@ struct Upstream {
 
 #[derive(Deserialize)]
 struct Version {
-    source: Option<Source>,
+    source: Source,
     #[serde(default)]
     patches: Vec<Patch>,
 }
@@ -80,7 +80,7 @@ struct Patch {
 #[derive(Deserialize)]
 struct Source {
     url: String,
-    sha256: Option<String>,
+    sha256: String,
 }
 
 #[derive(Serialize)]
@@ -183,7 +183,7 @@ impl Git<'_> {
             let changes = packages.entry((*package).into()).or_default();
             changes.package_touched = true;
             match rest {
-                ["patches", file] if file.ends_with(".patch") => {
+                ["patches", file] if vug::starlark::relative(file) => {
                     changes.patches.insert(path.into());
                 }
                 _ if path.ends_with(".star") => {
@@ -274,11 +274,7 @@ fn record<T: for<'de> Deserialize<'de>>(
     path: &str,
     symbol: &str,
 ) -> Result<(T, BTreeSet<PathBuf>), String> {
-    #[cfg(not(test))]
-    let load = crate::evaluate::record;
-    #[cfg(test)]
-    let load = vug::starlark::record;
-    let evaluated = load(root, Path::new(package), Path::new(path), symbol)?;
+    let evaluated = crate::evaluate::record(root, Path::new(package), Path::new(path), symbol)?;
     if evaluated
         .value
         .get("schema_version")
@@ -357,19 +353,33 @@ fn package_archive_origins(upstream: &Upstream) -> Result<Vec<Url>, String> {
         .sources
         .iter()
         .filter(|value| !value.starts_with("git+ssh://"))
-        .map(|value| parse_origin(value))
+        .map(|value| {
+            let url = parse_url(value).map_err(|e| format!("invalid package origin: {e}"))?;
+            if url.query().is_some() {
+                return Err("package origins must have no query".into());
+            }
+            Ok(url)
+        })
         .collect()
 }
 
 fn matches_origin(origin: &Url, url: &Url) -> bool {
-    model::origin_matches(
-        origin.host_str().expect("HTTPS host"),
-        origin.port_or_known_default().expect("HTTPS port").into(),
-        origin.path(),
-        url.host_str().expect("HTTPS host"),
-        url.port_or_known_default().expect("HTTPS port").into(),
-        url.path(),
-    )
+    let matches_path = |path| {
+        model::origin_matches(
+            origin.host_str().expect("HTTPS host"),
+            origin.port_or_known_default().expect("HTTPS port").into(),
+            path,
+            url.host_str().expect("HTTPS host"),
+            url.port_or_known_default().expect("HTTPS port").into(),
+            url.path(),
+        )
+    };
+    if origin.path().ends_with('/') {
+        matches_path(origin.path())
+    } else {
+        (origin.host() == url.host() && origin.port() == url.port() && origin.path() == url.path())
+            || matches_path(&format!("{}/", origin.path()))
+    }
 }
 
 fn safe_segment(segment: &str) -> bool {
@@ -400,7 +410,7 @@ impl Policy {
             if !matches!(parts.as_slice(), ["packages", shard, package, "patches", file]
                 if naming::model::valid_name(package)
                     && naming::model::shard(package) == *shard
-                    && file.ends_with(".patch"))
+                    && vug::starlark::relative(file))
             {
                 return Err(format!("{candidate}: expected a candidate patch path"));
             }
@@ -737,7 +747,7 @@ impl<D: Downloads> Inspection<'_, D> {
                 .iter()
                 .map(|patch| {
                     if patch.file.contains('/')
-                        || !patch.file.ends_with(".patch")
+                        || !vug::starlark::relative(&patch.file)
                         || !is_hex(&patch.sha256, 64)
                     {
                         return Err(format!("{path}: invalid patch name"));
@@ -768,9 +778,7 @@ impl<D: Downloads> Inspection<'_, D> {
                     .into_iter()
                     .filter(|patch| directly_changed || changes.patches.contains(patch)),
             );
-            if let Some(source) = version.source {
-                changed_sources.push((path, source));
-            }
+            changed_sources.push((path, version.source));
         }
         if !affected {
             return Ok(None);
@@ -825,10 +833,7 @@ impl<D: Downloads> Inspection<'_, D> {
                     if !origins.iter().any(|origin| matches_origin(origin, &url)) {
                         return Err(Issue::approval("source_origin_unapproved"));
                     }
-                    let digest = source
-                        .sha256
-                        .ok_or_else(|| Issue::failed("invalid_source_sha256"))?;
-                    sources.push((path, url, digest));
+                    sources.push((path, url, source.sha256));
                     Ok(())
                 });
             note(allowed, &mut status[0], 3, path, findings);
@@ -902,7 +907,10 @@ pub(crate) fn verify(
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_resolve(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(120)))
         .build();
     let downloads = Agent::with_parts(
         config,
@@ -1046,10 +1054,16 @@ mod tests {
 
         fn package_record(&self, origin: &str) {
             self.write(
+                "recipes/demo.nix",
+                b"{ pkgs, prev, patches, src, version }: prev\n",
+            );
+            self.write(
                 "packages/de/demo/package.star",
                 format!(
                     "PACKAGE = {}\n",
-                    json!({"schema_version":1,"upstream":{"sources":[origin]}})
+                    json!({"schema_version":1,"name":"demo","license":"MIT","visibility":"public",
+                        "reason":"upstream-binary","recipe":"recipes/demo.nix","nix_system":"x86_64-linux",
+                        "nix_attribute":["demo"],"outputs":["out"],"upstream":{"sources":[origin]}})
                 )
                 .as_bytes(),
             );
@@ -1068,7 +1082,8 @@ mod tests {
                 "packages/de/demo/versions/1.star",
                 format!(
                     "RECORD = {}\n",
-                    json!({"schema_version":1,"patches":patches,"source":{"url":url,"sha256":hash}})
+                    json!({"schema_version":1,"version":"1","nixpkgs_rev":NIXPKGS_COMMIT,
+                        "patches":patches,"source":{"url":url,"sha256":hash}})
                 )
                 .as_bytes(),
             );
@@ -1126,6 +1141,13 @@ mod tests {
     fn url_components_and_public_addresses_enforce_boundaries() {
         let origin = parse_url("https://GitHub.com:443/test/demo/").unwrap();
         assert!(matches_origin(&origin, &parse_url(SOURCE).unwrap()));
+        let origins = package_archive_origins(&Upstream {
+            sources: vec![UPSTREAM.trim_end_matches('/').to_owned()],
+        })
+        .unwrap();
+        assert!(matches_origin(&origins[0], &parse_url(SOURCE).unwrap()));
+        let other = parse_url("https://github.com/test/demolition/file").unwrap();
+        assert!(!matches_origin(&origins[0], &other));
         for value in [
             "https://github.com:444/test/demo/file",
             "https://github.com.evil.test/test/demo/file",
@@ -1171,7 +1193,7 @@ mod tests {
     #[test]
     fn pinned_source_hash_and_patch_bytes_are_checked() {
         let fixture = Fixture::new(None);
-        fixture.package_record(UPSTREAM);
+        fixture.package_record(UPSTREAM.trim_end_matches('/'));
         fixture.version(SOURCE, b"source bytes", true);
         fixture.write(PATCH, b"patch bytes");
         fixture.commit();
@@ -1307,15 +1329,20 @@ mod tests {
         write_helper(&fixture, b"original");
         fixture.write(
             "packages/de/demo/versions/1.star",
-            b"load(\"//lib/release.star\", \"source\")\nRECORD = {\"schema_version\": 1, \"source\": source, \"patches\": []}\n",
+            b"load(\"//lib/release.star\", \"source\")\nRECORD = {\"schema_version\": 1, \"version\": \"1\", \"nixpkgs_rev\": \"0123456789abcdef0123456789abcdef01234567\", \"source\": source}\n",
         );
         fixture.write(
             "packages/ot/other/package.star",
-            b"PACKAGE = {\"schema_version\": 1, \"upstream\": {\"sources\": [\"https://example.org/project\"]}}\n",
+            br#"PACKAGE = {"schema_version":1,"name":"other","license":"MIT","visibility":"public",
+    "reason":"fast-lane","recipe":"nix-package","nix_system":"x86_64-linux",
+    "nix_attribute":["other"],"outputs":["out"],"upstream":{"sources":["https://example.org/project"]}}
+"#,
         );
         fixture.write(
             "packages/ot/other/versions/1.star",
-            b"RECORD = {\"schema_version\": 1, \"patches\": []}\n",
+            br#"RECORD = {"schema_version":1,"version":"1","nixpkgs_rev":"0123456789abcdef0123456789abcdef01234567",
+    "source":{"url":"https://example.org/project/source","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+"#,
         );
         fixture.commit();
         fixture.base = fixture.git(&["rev-parse", "HEAD"]);
