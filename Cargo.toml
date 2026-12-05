@@ -32,4 +32,4 @@ zstd = "0.14"
 zbus = "=5.14.0"
 
 [build-dependencies]
-leanfran-build = "=0.14.0"
+leanfran-build = "=0.15.0"

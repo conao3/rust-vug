@@ -1417,12 +1417,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "leanfran-build"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45fca4a92475fb9760749d819f28345bb959ab9f186ef603b801f7c90538a09e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syn 3.0.10",
+ "toml",
+]
+
+[[package]]
 name = "leanfran-macros"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3ed6ea60f11e8a6ef02e5f49a2ceec616947b39f49df4db2b28f32d3814f1a"
 dependencies = [
- "leanfran-build",
+ "leanfran-build 0.14.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2774,7 +2789,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "leanfran",
- "leanfran-build",
+ "leanfran-build 0.15.0",
  "libc",
  "lzma-rust2",
  "rustix",
