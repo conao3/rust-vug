@@ -136,7 +136,7 @@ values via systemd `LoadCredential` from the private runtime directory.
 
 The client consumes signed locks; it does not generate them. Management CI
 writes the lock with `vug record lock [--file vug.star] [--lock vug.lock]
---signing-key KEY --runtime vug=STORE_PATH:bin/vug [--trust trust.toml]
+--signing-key KEY --runtime vug=STORE_PATH:bin/vug[=DRV_PATH] [--trust trust.toml]
 [--allow-local-build]
 [--host HOST --user USER]`. It evaluates the declaration, resolves each
 package output with `nix eval` against the pinned nixpkgs revision and

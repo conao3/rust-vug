@@ -352,6 +352,8 @@ pub struct Output {
 pub struct Tool {
     pub store_path: String,
     pub executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drv_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -404,6 +406,11 @@ impl Lock {
                         .values()
                         .map(|out| (out.store_path.as_str(), drv.as_str())),
                 );
+            }
+        }
+        for tool in self.runtime.values() {
+            if let Some(drv) = &tool.drv_path {
+                queue.push_back((tool.store_path.as_str(), drv.as_str()));
             }
         }
         let mut paths = BTreeMap::new();
@@ -466,6 +473,9 @@ impl Lock {
             check(identifier(id) && relative(&tool.executable), || {
                 format!("invalid fixed runtime {id}")
             })?;
+            if let Some(drv) = &tool.drv_path {
+                derivation_path(drv)?;
+            }
             roots.insert(&tool.store_path);
         }
         check(self.runtime.contains_key("vug"), || {

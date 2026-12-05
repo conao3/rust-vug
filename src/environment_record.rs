@@ -171,7 +171,14 @@ pub fn lock_command(args: &LockArgs) -> Output {
     };
     let trust = Trust::load(&trust_path, uid).map_err(Failure::invalid)?;
     let (key_name, key) = signing_key(&args.signing_key, uid)?;
-    let runtime = parse_runtime(&args.runtime)?;
+    let mut runtime = parse_runtime(&args.runtime)?;
+    if args.allow_local_build {
+        for tool in runtime.values_mut() {
+            if tool.drv_path.is_none() {
+                tool.drv_path = host::daemon_deriver(&tool.store_path);
+            }
+        }
+    }
     let overlay_packages = overlay_packages(&declaration, &args.registry)?;
     let evaluated = evaluate_outputs(&declaration, &overlay_packages)?;
     let origins = trust
@@ -268,16 +275,24 @@ fn signing_key(path: &Path, uid: u32) -> Result<(String, SigningKey), E> {
 fn parse_runtime(values: &[String]) -> Result<BTreeMap<String, Tool>, E> {
     let mut runtime = BTreeMap::new();
     for value in values {
-        let (id, rest) = value
-            .split_once('=')
-            .ok_or_else(|| Failure::invalid("runtime must be ID=STORE_PATH:EXECUTABLE"))?;
-        let (path, executable) = rest
-            .split_once(':')
-            .ok_or_else(|| Failure::invalid("runtime must be ID=STORE_PATH:EXECUTABLE"))?;
+        let (id, rest) = value.split_once('=').ok_or_else(|| {
+            Failure::invalid("runtime must be ID=STORE_PATH:EXECUTABLE[=DRV_PATH]")
+        })?;
+        let (path, exec_and_drv) = rest.split_once(':').ok_or_else(|| {
+            Failure::invalid("runtime must be ID=STORE_PATH:EXECUTABLE[=DRV_PATH]")
+        })?;
+        let (executable, drv_path) = match exec_and_drv.split_once('=') {
+            Some((exec, drv)) => {
+                crate::environment_lock::derivation_path(drv).map_err(Failure::invalid)?;
+                (exec, Some(drv.to_owned()))
+            }
+            None => (exec_and_drv, None),
+        };
         store_path(path).map_err(Failure::invalid)?;
         let tool = Tool {
             store_path: path.to_owned(),
             executable: executable.to_owned(),
+            drv_path,
         };
         if runtime.insert(id.to_owned(), tool).is_some() {
             return Err(Failure::invalid(format!("duplicate runtime {id}")));
@@ -616,13 +631,20 @@ fn generate(
             },
         );
     }
+    for tool in runtime.values() {
+        if let Some(drv_path) = &tool.drv_path {
+            derivations
+                .entry(tool.store_path.clone())
+                .or_insert(drv_path.as_str());
+        }
+    }
     let limits = trust.limits();
     let mut closure = BTreeMap::new();
     let mut pending: Vec<_> = runtime
         .values()
         .map(|tool| {
             store_path(&tool.store_path)
-                .map(|path| (path, None))
+                .map(|path| (path, tool.drv_path.as_deref()))
                 .map_err(Failure::invalid)
         })
         .collect::<Result<_, _>>()?;
@@ -967,6 +989,7 @@ mod tests {
                     nar_hash: HASH.into(),
                     nar_size: 64,
                     references: BTreeSet::new(),
+                    deriver: None,
                 }))
             },
         )
@@ -978,6 +1001,40 @@ mod tests {
         assert!(text.contains("local_build = true"));
         lock.closure.get_mut(B).unwrap().local_build = false;
         assert!(lock.validate(&declaration, &trust).is_err());
+
+        // A fixed runtime with its own derivation can also be locked as local_build.
+        let mut built_runtime = Vec::new();
+        let (_, mut rt_lock) = generate(
+            &declaration,
+            &trust,
+            &Evaluation {
+                outputs: Outputs::from([(
+                    "glibc".into(),
+                    BTreeMap::from([("out".into(), A.into())]),
+                )]),
+                derivations: BTreeMap::from([("glibc".into(), DRV.into())]),
+                denied: BTreeSet::new(),
+            },
+            parse_runtime(&[format!("vug={VUG}:bin/vug={DRV}")]).unwrap(),
+            ("fixture-lock", &key()),
+            (&origins, |_, path| {
+                Ok((path.as_str() == A).then(|| narinfo(A, &[], &key())))
+            }),
+            |path, drv| {
+                built_runtime.push((path.to_string(), drv.to_owned()));
+                Ok(Some(host::PathInfo {
+                    nar_hash: HASH.into(),
+                    nar_size: 64,
+                    references: BTreeSet::new(),
+                    deriver: None,
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(built_runtime, [(VUG.into(), DRV.into())]);
+        assert!(rt_lock.closure[VUG].local_build);
+        assert_eq!(rt_lock.runtime["vug"].drv_path.as_deref(), Some(DRV));
+        assert!(rt_lock.validate(&declaration, &trust).is_ok());
     }
 
     #[test]

@@ -506,6 +506,15 @@ pub struct PathInfo {
     pub nar_hash: String,
     pub nar_size: u64,
     pub references: BTreeSet<String>,
+    #[serde(default)]
+    pub deriver: Option<String>,
+}
+
+pub fn daemon_deriver(path: &str) -> Option<String> {
+    daemon_path_info(path)
+        .ok()
+        .and_then(|info| info.deriver)
+        .filter(|drv| crate::environment_lock::derivation_path(drv).is_ok())
 }
 
 pub fn daemon_path_info(path: &str) -> Result<PathInfo, E> {
