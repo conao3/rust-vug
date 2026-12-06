@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use vug::declaration::{Backend, Declaration, DesktopEntry, Kind, RestartPolicy, overlaps};
-use vug::nix_cache::signed::Object;
+use vug::nix_cache::{StorePath, signed::Object};
 use vug::starlark::{Context, digest, identifier, read_beneath, sha256};
 
 use crate::environment_files::{self as files, Leaf, Snapshot};
@@ -294,12 +294,22 @@ pub fn evaluate(
 impl Checked {
     pub fn load(host: &Host, path: &Path, lock: Option<&Path>) -> Result<Self, E> {
         let path = absolute(path)?;
+        let (declaration, modules) = evaluate(&path, &host.ctx)?;
+        Self::load_evaluated(host, path, lock, declaration, modules)
+    }
+
+    fn load_evaluated(
+        host: &Host,
+        path: PathBuf,
+        lock: Option<&Path>,
+        declaration: Declaration,
+        modules: BTreeMap<PathBuf, String>,
+    ) -> Result<Self, E> {
         let lock_path = absolute(
             &lock
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.with_file_name("vug.lock")),
         )?;
-        let (declaration, modules) = evaluate(&path, &host.ctx)?;
         declaration
             .check_target(&host.ctx)
             .map_err(Failure::invalid)?;
@@ -392,7 +402,7 @@ pub struct Plan {
     code: Option<String>,
     pub fixed: Fixed,
     estimates: Value,
-    os_observation: Value,
+    pub os_observation: Value,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -579,8 +589,25 @@ pub fn switch_plan(
     path: &Path,
     lock: Option<&Path>,
     allow: &[String],
-) -> Result<(Plan, Option<vug::declaration::Os>, BTreeSet<String>), E> {
-    let checked = Checked::load(host, path, lock)?;
+    cli_candidate: Option<StorePath>,
+) -> Result<(Plan, Option<StorePath>, BTreeSet<String>), E> {
+    let path = absolute(path)?;
+    let (declaration, modules) = evaluate(&path, &host.ctx)?;
+    let declared_candidate = declaration
+        .os
+        .as_ref()
+        .map(|os| os.candidate.parse::<StorePath>())
+        .transpose()
+        .map_err(Failure::invalid)?;
+    if let (Some(cli), Some(declared)) = (&cli_candidate, &declared_candidate)
+        && cli != declared
+    {
+        return Err(Failure::invalid(format!(
+            "--os-candidate {cli} conflicts with os.candidate {declared}"
+        )));
+    }
+    let candidate = cli_candidate.or(declared_candidate);
+    let checked = Checked::load_evaluated(host, path, lock, declaration, modules)?;
     let profile = &checked.declaration.profile.id;
     let current = host
         .current(profile)?
@@ -602,10 +629,9 @@ pub fn switch_plan(
         .cloned()
         .collect();
     let (plan, _) = make_plan(host, &checked, None, home_allow, None, None, None)?;
-    let os = checked.declaration.os;
     let mut guarded: BTreeSet<_> = checked.trust.protected_units.into_iter().collect();
     guarded.insert("tmux-server.service".into());
-    Ok((plan, os, guarded))
+    Ok((plan, candidate, guarded))
 }
 
 pub fn login_plan(host: &Host, pending: &Pending, session: &Session) -> Result<Plan, E> {

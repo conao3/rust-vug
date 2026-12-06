@@ -434,8 +434,6 @@ pub struct Command {
 #[serde(deny_unknown_fields)]
 pub struct Os {
     pub candidate: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postprocess: Option<String>,
 }
 
 pub fn check(pass: bool, message: impl FnOnce() -> String) -> Result<(), String> {
@@ -790,12 +788,6 @@ impl Declaration {
         }
         if let Some(os) = &self.os {
             os.candidate.parse::<crate::nix_cache::StorePath>()?;
-            check(
-                os.postprocess
-                    .as_deref()
-                    .is_none_or(|p| p == "nixos-configuration:make-switch"),
-                || "unknown OS postprocess recipe".into(),
-            )?;
         }
         Ok(())
     }

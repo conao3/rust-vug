@@ -76,7 +76,7 @@ enum Commands {
         #[command(subcommand)]
         command: RecordCommands,
     },
-    /// Produce a read-only Home plan.
+    /// Produce a read-only Home plan and observe any OS change.
     #[cfg(target_os = "linux")]
     Plan(environment_cli::PlanArgs),
     /// Switch the OS when needed, then apply Home.
@@ -128,9 +128,6 @@ enum SystemCommands {
         /// Absolute store path of the built NixOS toplevel.
         #[arg(long)]
         candidate: String,
-        /// ID of a registered Makefile post-process recipe to report.
-        #[arg(long)]
-        postprocess: Option<String>,
         /// Run the candidate's privileged, allowlisted dry-activate action.
         #[arg(long)]
         dry_activate: bool,
@@ -218,7 +215,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "--directory",
     "--store-path",
     "--candidate",
-    "--postprocess",
+    "--os-candidate",
     "--plan",
     "--lock",
     "--allow-protected",
@@ -302,10 +299,7 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
             }
         },
         #[cfg(target_os = "linux")]
-        Commands::Plan(args) => print_environment(
-            environment_cli::home_command(&environment_cli::HomeCommands::Plan(args.clone())),
-            cli.output,
-        ),
+        Commands::Plan(args) => print_environment(environment_cli::plan_command(args), cli.output),
         #[cfg(target_os = "linux")]
         Commands::Switch(args) => {
             print_environment(environment_cli::switch_command(args), cli.output)
@@ -336,7 +330,6 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
         Commands::System { command } => match command {
             SystemCommands::ObserveOs {
                 candidate,
-                postprocess,
                 dry_activate,
             } => {
                 if !matches!(cli.output, Output::Json) {
@@ -345,8 +338,8 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
                         "system observe-os only supports JSON output".to_owned(),
                     ));
                 }
-                let (report, status) =
-                    observe_os::run(candidate, postprocess.as_deref(), *dry_activate)?;
+                let candidate = candidate.parse().map_err(input_failure)?;
+                let (report, status) = observe_os::run(&candidate, *dry_activate)?;
                 print_json(&report)?;
                 Ok(status)
             }

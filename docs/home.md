@@ -37,8 +37,9 @@ Planning and applying check that the declaration matches the local host.
 
 | Command | Effect |
 |---|---|
-| `vug plan > plan.json` or `vug home plan > plan.json` | Observe owned files and affected units; save a read-only plan. |
-| `vug switch [--file FILE] [--lock LOCK] [--allow-protected UNIT] [--dry-run]` | Plan Home, apply a changed NixOS candidate if declared, then apply Home and report both outcomes. |
+| `vug home plan > plan.json` | Observe owned files and affected units and save a read-only Home plan. |
+| `vug plan [--os-candidate STORE_PATH] > plan.json` | Produce a read-only Home plan with an observation of any [OS change](system.md). |
+| `vug switch [--file FILE] [--lock LOCK] [--os-candidate STORE_PATH] [--allow-protected UNIT] [--dry-run]` | Plan Home, switch to a changed NixOS candidate if supplied, then apply Home and report both outcomes. |
 | `vug home apply --plan plan.json [--wait]` | Recheck under the operation lock, acquire and pin the closure, then apply. |
 | `vug home status --operation UUID` | Inspect the operation, outcome and recovery status. |
 | `vug home status --profile demo` | Inspect the active generation, pending operations, and deferred units. |

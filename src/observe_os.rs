@@ -8,7 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vug::fetch::{sha256_file, sha256_reader};
+use vug::fetch::sha256_file;
 use vug::nix_cache::StorePath;
 
 type Failure = (i32, String);
@@ -19,9 +19,6 @@ const CURRENT: &str = "/run/current-system";
 const NIX_STORE: &str = "/run/current-system/sw/bin/nix-store";
 const SYSTEMCTL: &str = "/run/current-system/sw/bin/systemctl";
 const ALLOWLIST: &str = "/etc/vug-observe-os.allow";
-const POSTPROCESS_ID: &str = "nixos-configuration:make-switch";
-const POSTPROCESS_MAKEFILE: &str = "/etc/vug/observe-os/Makefile";
-const POSTPROCESS_SHA256: &str = "5966bca6d83af75887c2ebfd1505b029bb19b09c85182dcd470a713f7f5ff97e";
 const SCOPES: [&str; 2] = ["system", "user"];
 const UNIT_TYPES: [&str; 11] = [
     "automount",
@@ -41,19 +38,14 @@ fn other(error: impl ToString) -> Failure {
     (version::other_status(), error.to_string())
 }
 
-pub(crate) fn run(
-    candidate: &str,
-    postprocess: Option<&str>,
-    dry_requested: bool,
-) -> Result<(Value, i32), Failure> {
-    let candidate = candidate.parse::<StorePath>().map_err(input_failure)?;
+pub(crate) fn run(candidate: &StorePath, dry_requested: bool) -> Result<(Value, i32), Failure> {
     if dry_requested {
-        authorize_dry(&candidate)?;
+        authorize_dry(candidate)?;
     }
     let current = Path::new(CURRENT);
     let store = Path::new(STORE);
     let candidate_path = Path::new(candidate.as_str());
-    let static_diff = observe_static(current, &candidate, store, closure, observe_manager)?;
+    let static_diff = observe_static(current, candidate, store, closure, observe_manager)?;
     let (dry, status) = if dry_requested {
         let switch = checked_switch(candidate_path, store)?;
         dry_activate(&switch)
@@ -64,9 +56,6 @@ pub(crate) fn run(
         json!({
             "static_diff": static_diff,
             "dry_activate": dry,
-            "makefile_postprocess": report_postprocess(
-                postprocess, Path::new(POSTPROCESS_MAKEFILE), POSTPROCESS_SHA256
-            ),
             "unobservable_effects": unobservable_effects(),
         }),
         status,
@@ -551,7 +540,7 @@ fn dry_activate(switch: &Path) -> (Value, i32) {
         "unobserved": ["user_unit_actions", "activation_script_side_effects"],
         "limitations": [
             "dry-activate uses privileged /run/nixos state, takes the switch lock and runs pre-switch checks.",
-            "At nixpkgs e713fda5ec9fad59317d86214b1ee646a11896ea, switch-to-configuration-ng returns from the system branch before enumerating user units."
+            "switch-to-configuration-ng dry activation can exit after reporting system actions, before enumerating user unit actions."
         ]
     });
     match Command::new(switch)
@@ -575,48 +564,6 @@ fn dry_activate(switch: &Path) -> (Value, i32) {
         Err(error) => report["error"] = json!(error.to_string()),
     }
     (report, version::other_status())
-}
-
-fn report_postprocess(id: Option<&str>, makefile: &Path, expected: &str) -> Value {
-    let Some(id) = id else {
-        return json!({ "status": "not_requested" });
-    };
-    if id != POSTPROCESS_ID {
-        return json!({ "status": "unknown", "id": id, "reason": "unregistered_id" });
-    }
-    let digest = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(makefile)
-        .and_then(|file| {
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > 1024 * 1024 {
-                return Err(io::Error::other("expected a regular Makefile up to 1 MiB"));
-            }
-            sha256_reader(file.take(1024 * 1024 + 1))
-        });
-    match digest {
-        Ok(digest) if digest == expected => json!({
-            "status": "registered",
-            "id": id,
-            "sha256": digest,
-            "operations": [
-                "systemctl --user daemon-reload",
-                "systemctl --user restart timers.target",
-                "stop xfce4-appfinder",
-                "send USR1 to sxhkd",
-                "display settings warnings"
-            ]
-        }),
-        Ok(digest) => json!({
-            "status": "unknown", "id": id, "reason": "version_mismatch",
-            "sha256": digest, "registered_sha256": expected
-        }),
-        Err(_) => json!({
-            "status": "unknown", "id": id, "reason": "makefile_unavailable",
-            "registered_sha256": expected
-        }),
-    }
 }
 
 fn unobservable_effects() -> Value {
@@ -831,39 +778,6 @@ mod tests {
             check(&format!("dependents/default.target.{kind}/{tmux}"));
             fs::remove_file(dir.join(tmux)).unwrap();
         }
-    }
-
-    #[test]
-    fn registration_requires_matching_makefile_and_never_runs_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let makefile = tmp.path().join("Makefile");
-        let content = "switch:\n\ttouch sentinel\n";
-        let expected = sha256_reader(content.as_bytes()).unwrap();
-        let report = |id| report_postprocess(id, &makefile, &expected);
-        assert_eq!(report(None)["status"], "not_requested");
-        assert_eq!(report(Some("other"))["reason"], "unregistered_id");
-        assert_eq!(
-            report(Some(POSTPROCESS_ID))["reason"],
-            "makefile_unavailable"
-        );
-        write(&makefile, content);
-        let registered = report(Some(POSTPROCESS_ID));
-        assert_eq!(registered["status"], "registered");
-        assert_eq!(registered["sha256"], expected);
-        assert_eq!(
-            registered["operations"],
-            json!([
-                "systemctl --user daemon-reload",
-                "systemctl --user restart timers.target",
-                "stop xfce4-appfinder",
-                "send USR1 to sxhkd",
-                "display settings warnings"
-            ])
-        );
-        assert!(!tmp.path().join("sentinel").exists());
-        write(&makefile, "changed");
-        assert_eq!(report(Some(POSTPROCESS_ID))["reason"], "version_mismatch");
-        assert!(report(Some(POSTPROCESS_ID)).get("operations").is_none());
     }
 
     #[test]

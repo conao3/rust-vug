@@ -44,7 +44,7 @@ See [User environments](docs/home.md) for the setup and current limits.
 |---|---|
 | [User environments](docs/home.md) | Starlark declarations, plans, apply, rollback and recovery |
 | [Package registry](docs/record.md) | Starlark package and version records |
-| [NixOS observation](docs/system.md) | Read-only inspection of built NixOS candidates |
+| [NixOS observation and switching](docs/system.md) | Preview and switch to built NixOS candidates |
 | [Merge checks](docs/merge-checks.md) | Merge scope, check results and merge decisions |
 | [Caches and roots](docs/cache.md) | Nix signatures, cache policy and garbage collection |
 
@@ -59,10 +59,10 @@ The validator reads `packages/<shard>/<name>/package.star` and
 
 ## Systems
 
-Inspect a built NixOS candidate without switching:
+Preview a built NixOS candidate alongside your Home plan:
 
 ```sh
-vug system observe-os --candidate "$(readlink -f ./result)"
+vug plan --os-candidate "$(readlink -f ./result)"
 ```
 
 ## Check

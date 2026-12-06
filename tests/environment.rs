@@ -1180,6 +1180,44 @@ fn switch_dry_run_has_an_unchanged_os_and_home_failure_can_retain_switched_os() 
 }
 
 #[test]
+fn plan_and_switch_reject_invalid_os_candidate_paths() {
+    let f = Fixture::new();
+    for command in ["plan", "switch"] {
+        let result = f.cmd(&[command, "--file", "missing.star", "--os-candidate", "help"]);
+        assert_eq!(result.status.code(), Some(254), "{result:?}");
+        let error: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(error["code"], "INVALID_INPUT");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid Nix store path"));
+    }
+}
+
+#[test]
+fn plan_and_switch_reject_conflicting_os_candidates() {
+    let f = Fixture::new();
+    let file = f.path("vug.star");
+    let before = fs::read_to_string(&file).unwrap();
+    let declared = "/nix/store/00000000000000000000000000000000-nixos-declared";
+    let cli = "/nix/store/11111111111111111111111111111111-nixos-cli";
+    let declaration = before.replacen(
+        "    return {",
+        &format!("    return {{\n        \"os\": {{\"candidate\": \"{declared}\"}},"),
+        1,
+    );
+    assert_ne!(declaration, before);
+    fs::write(&file, &declaration).unwrap();
+
+    for command in ["plan", "switch"] {
+        let result = f.cmd(&[command, "--os-candidate", cli]);
+        assert_eq!(result.status.code(), Some(254), "{result:?}");
+        let error: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(error["code"], "INVALID_INPUT");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(&format!(
+            "--os-candidate {cli} conflicts with os.candidate {declared}"
+        )));
+    }
+}
+
+#[test]
 fn internal_signal_delivers_usr1_and_refuses_process_groups() {
     let f = Fixture::new();
     let mut target = Command::new("sh")
