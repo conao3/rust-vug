@@ -24,6 +24,9 @@
 
 # vug
 
+> [!NOTE]
+> **Project status**: `vug` is no longer under active development as a Home Manager and exception-package replacement. This repository remains public as a reference; see [Three Walls I Hit Building vug, a Custom Environment Manager on Nix, in 16 Days](https://s.conao3.com/blog/2026/126d56) for the measured results behind this decision.
+
 vug evaluates `vug.star` without access to the host, then uses a signed
 `vug.lock` to retrieve an exact Nix store closure without evaluating or
 building packages on the client. A saved plan can change vug-owned dotfiles
