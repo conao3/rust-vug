@@ -18,7 +18,7 @@ serde_json = { version = "1", features = ["unbounded_depth"] }
 serde_json_canonicalizer = "0.4.1"
 starlark = "=0.14.2"
 toml = "1.2.3"
-ureq = "3.5"
+ureq = "3.6"
 url = "2.5"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 getrandom = "0.4"
