@@ -14,7 +14,6 @@ use vug::starlark::{read_beneath, sha256};
 
 use crate::environment::{self as env, Checked, E, Failure, Host};
 use crate::environment_fhs as fhs;
-use crate::environment_files::private_dir;
 use crate::environment_host as host;
 use crate::environment_lock::{Lock, Trust};
 use crate::environment_operation as operation;
@@ -23,6 +22,13 @@ use crate::environment_operation as operation;
 pub enum HomeCommands {
     /// Produce a read-only, reproducible change plan.
     Plan(HomePlanArgs),
+    /// Verify a declaration's signed lock and local inputs without planning or applying.
+    Verify {
+        #[arg(long, default_value = "vug.star")]
+        file: PathBuf,
+        #[arg(long)]
+        lock: Option<PathBuf>,
+    },
     /// Apply an existing plan using an independent user service.
     Apply {
         #[arg(long)]
@@ -120,6 +126,7 @@ pub fn home_command(command: &HomeCommands) -> Output {
     let host = Host::local()?;
     match command {
         HomeCommands::Plan(args) => plan(&host, args, None),
+        HomeCommands::Verify { file, lock } => verify(&host, file, lock.as_deref()),
         HomeCommands::Rollback {
             plan: args,
             generation,
@@ -151,6 +158,26 @@ fn plan(host: &Host, args: &HomePlanArgs, generation: Option<u64>) -> Output {
         args.allow_protected.clone(),
     )?;
     Ok((Some(serde_json::to_value(plan).map_err(Failure::io)?), 0))
+}
+
+fn verify(host: &Host, file: &Path, lock: Option<&Path>) -> Output {
+    let checked = Checked::load(host, file, lock)?;
+    Ok((
+        Some(json!({
+            "schema_version": 1,
+            "state": "verified",
+            "profile": checked.declaration.profile.id,
+            "store_backend": checked.declaration.profile.store_backend,
+            "declaration_digest": checked.lock.declaration_digest,
+            "lock_digest": checked.lock.lock_digest,
+            "lock_key_name": checked.lock.lock_key_name,
+            "packages": checked.lock.attributes.len(),
+            "runtime_tools": checked.lock.runtime.len(),
+            "closure_paths": checked.objects.len(),
+            "local_build_paths": checked.lock.closure.values().filter(|entry| entry.local_build).count(),
+        })),
+        0,
+    ))
 }
 
 impl PlanArgs {
@@ -676,7 +703,7 @@ pub fn doctor_command(args: &DoctorArgs) -> Output {
                 Err(_) => "unknown",
             }
         }
-        Ok(Backend::VugOwned) => match private_dir(&host.store, host.uid, false) {
+        Ok(Backend::VugOwned) => match host.check_store() {
             Ok(true) => "passed",
             Ok(false) => "unknown",
             Err(error) => diagnostic(Err(&error)),

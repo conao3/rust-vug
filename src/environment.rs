@@ -314,7 +314,8 @@ impl Checked {
             .check_target(&host.ctx)
             .map_err(Failure::invalid)?;
         let trust = Trust::load(&host.trust, host.uid).map_err(Failure::invalid)?;
-        let mut lock = Lock::load(&lock_path).map_err(Failure::invalid)?;
+        let (mut lock, lock_file_hash) =
+            Lock::load_with_hash(&lock_path).map_err(Failure::invalid)?;
         let objects = lock
             .validate(&declaration, &trust)
             .map_err(Failure::invalid)?;
@@ -328,14 +329,7 @@ impl Checked {
             .into_iter()
             .map(|(p, h)| (root.join(p), h))
             .collect::<BTreeMap<_, _>>();
-        hashes.insert(
-            lock_path.clone(),
-            sha256(
-                read_file(&lock_path, 32 * 1024 * 1024)
-                    .map_err(Failure::invalid)?
-                    .as_bytes(),
-            ),
-        );
+        remember_input_hash(&mut hashes, lock_path.clone(), lock_file_hash)?;
         let mut data = BTreeMap::new();
         let mut total = 0;
         for input in declaration
@@ -353,27 +347,29 @@ impl Checked {
             if total > 64 * 1024 * 1024 {
                 return Err(Failure::invalid("total profile input size exceeds limit"));
             }
-            hashes.insert(root.join(input), sha256(&bytes));
+            remember_input_hash(&mut hashes, root.join(input), sha256(&bytes))?;
             data.insert(input.clone(), bytes);
         }
         let mut file_data = BTreeMap::new();
+        let mut file_total = 0;
         for (path, file) in &declaration.dotfiles {
             let bytes = match file.generated().map_err(Failure::invalid)? {
-                Some(generated) => generated,
-                None => data[file.source.as_ref().unwrap()].clone(),
+                Some(generated) => {
+                    check_managed_file_budget(&mut file_total, generated.len())?;
+                    generated
+                }
+                None => {
+                    let source = &data[file.source.as_ref().unwrap()];
+                    check_managed_file_budget(&mut file_total, source.len())?;
+                    source.clone()
+                }
             };
             file_data.insert(path.clone(), bytes);
         }
         for (id, entry) in &declaration.desktop_entries {
-            file_data.insert(
-                DesktopEntry::path(id),
-                files::desktop_entry(&host.state, entry)?,
-            );
-        }
-        if file_data.values().map(Vec::len).sum::<usize>() > 64 * 1024 * 1024 {
-            return Err(Failure::invalid(
-                "managed file data exceeds total size limit",
-            ));
+            let bytes = files::desktop_entry(&host.state, entry)?;
+            check_managed_file_budget(&mut file_total, bytes.len())?;
+            file_data.insert(DesktopEntry::path(id), bytes);
         }
         Ok(Self {
             declaration,
@@ -390,6 +386,32 @@ impl Checked {
             file_data,
         })
     }
+}
+
+fn remember_input_hash(
+    hashes: &mut BTreeMap<PathBuf, String>,
+    path: PathBuf,
+    hash: String,
+) -> Result<(), E> {
+    if let Some(previous) = hashes.get(&path) {
+        if previous != &hash {
+            return Err(Failure::preconditions(format!(
+                "profile input changed while reading: {}",
+                path.display()
+            )));
+        }
+    } else {
+        hashes.insert(path, hash);
+    }
+    Ok(())
+}
+
+fn check_managed_file_budget(total: &mut usize, size: usize) -> Result<(), E> {
+    *total = total
+        .checked_add(size)
+        .filter(|total| *total <= 64 * 1024 * 1024)
+        .ok_or_else(|| Failure::invalid("managed file data exceeds total size limit"))?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

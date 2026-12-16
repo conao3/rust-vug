@@ -30,6 +30,7 @@ mod provenance;
 mod registry;
 mod version;
 
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
@@ -228,20 +229,23 @@ const VALUE_OPTIONS: &[&str] = &[
     "--trust",
     "--host",
     "--user",
+    "--registry",
+    "--signal",
+    "--pid",
 ];
 
 /// A bare `help` at the end of the arguments asks for the help of the command
 /// reached so far. clap only installs a `help` subcommand where a subcommand
 /// exists, so translate it for leaf commands as well.
-fn normalize_args(mut args: Vec<String>) -> Vec<String> {
+fn normalize_args(mut args: Vec<OsString>) -> Vec<OsString> {
     if args.last().is_some_and(|a| a == "help")
         && !args.iter().any(|arg| arg == "--")
         && args
             .get(args.len().saturating_sub(2))
-            .is_none_or(|a| !VALUE_OPTIONS.contains(&a.as_str()))
+            .is_none_or(|a| !VALUE_OPTIONS.iter().any(|option| a == *option))
         && let Some(last) = args.last_mut()
     {
-        *last = "--help".to_owned();
+        *last = "--help".into();
     }
     args
 }
@@ -572,14 +576,15 @@ fn main() {
             }
         }
     }
-    let cli = Cli::try_parse_from(normalize_args(std::env::args().collect())).unwrap_or_else(|e| {
-        let success = matches!(
-            e.kind(),
-            clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-        );
-        let _ = e.print();
-        std::process::exit(if success { 0 } else { version::usage_status() });
-    });
+    let cli =
+        Cli::try_parse_from(normalize_args(std::env::args_os().collect())).unwrap_or_else(|e| {
+            let success = matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            let _ = e.print();
+            std::process::exit(if success { 0 } else { version::usage_status() });
+        });
     match run(cli) {
         Ok(code) => std::process::exit(code),
         Err((code, error)) => {

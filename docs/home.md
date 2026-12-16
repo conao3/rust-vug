@@ -37,6 +37,7 @@ Planning and applying check that the declaration matches the local host.
 
 | Command | Effect |
 |---|---|
+| `vug home verify [--file FILE] [--lock LOCK]` | Verify the declaration, its signed lock, and local inputs without planning or applying. |
 | `vug home plan > plan.json` | Observe owned files and affected units and save a read-only Home plan. |
 | `vug plan [--os-candidate STORE_PATH] > plan.json` | Produce a read-only Home plan with an observation of any [OS change](system.md). |
 | `vug switch [--file FILE] [--lock LOCK] [--os-candidate STORE_PATH] [--allow-protected UNIT] [--dry-run]` | Plan Home, switch to a changed NixOS candidate if supplied, then apply Home and report both outcomes. |
@@ -47,6 +48,15 @@ Planning and applying check that the declaration matches the local host.
 | `vug home recover --operation UUID [--wait]` | Retry guarded restoration after an interrupted or uncertain operation. |
 | `vug home dev -- PROGRAM ARGS` | Run with the active generation on PATH and lease it. |
 | `vug home run --command NAME -- ARGS` | Run a named command from the active declaration. |
+
+`home verify` checks that the declaration targets the local host, the lock
+matches that declaration, and the signature and closure metadata satisfy
+`trust.toml`. It also checks that the referenced local inputs can be read and
+managed files can be rendered. It prints the declaration and lock digests,
+the lock key name, and counts for packages, runtime tools, and closure paths
+(including paths marked for local builds). It does not contact a cache or
+systemd, access the Nix store, check for Home ownership conflicts, or create
+state. Use `home plan` to check whether the changes can be applied.
 
 Apply and recovery require a working systemd user manager, `Linger=yes`,
 and an immutable vug executable: a Nix store path, or (for the static

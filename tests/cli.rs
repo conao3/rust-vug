@@ -222,6 +222,50 @@ fn policy_value_help_is_not_a_help_request() {
     assert_eq!(output.status.code(), Some(254));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn registry_value_help_is_not_a_help_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vug"))
+        .current_dir(dir.path())
+        .args([
+            "record",
+            "lock",
+            "--signing-key",
+            "key",
+            "--registry",
+            "help",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn path_arguments_accept_non_utf8_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let name = OsStr::from_bytes(b"registry-\xff");
+    std::fs::create_dir(dir.path().join(name)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vug"))
+        .current_dir(dir.path())
+        .args(["record", "check-tree", "--root"])
+        .arg(name)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_vug"))
+        .args(["version", "compare-versions", "--right", "1", "--left"])
+        .arg(name)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(252), "{output:?}");
+}
+
 #[test]
 fn check_tree_accepts_an_empty_registry() {
     let root = tempfile::tempdir().unwrap();

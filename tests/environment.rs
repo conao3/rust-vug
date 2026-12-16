@@ -589,6 +589,82 @@ fn activation_recheck_and_rollback_keep_signed_local_generations() {
 }
 
 #[test]
+fn home_verify_checks_signed_inputs_without_state_or_store() {
+    let f = Fixture::new();
+    fs::rename(f.path("vug.lock"), f.path("signed.lock")).unwrap();
+    fs::remove_dir_all(f.path("store")).unwrap();
+    fs::write(f.path("home/demo.backup"), "not part of lock verification").unwrap();
+    let args = ["home", "verify", "--lock", "signed.lock"];
+    let output = f.cmd(&args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["state"], "verified");
+    assert_eq!(report["profile"], "fixture");
+    assert_eq!(report["store_backend"], "vug-owned");
+    assert_eq!(report["lock_key_name"], "fixture-lock");
+    assert_eq!(report["packages"], 0);
+    assert_eq!(report["runtime_tools"], 1);
+    assert_eq!(report["closure_paths"], 1);
+    assert_eq!(report["local_build_paths"], 0);
+    for field in ["declaration_digest", "lock_digest"] {
+        assert_eq!(report[field].as_str().unwrap().len(), 64);
+    }
+    for (format, state) in [
+        ("text", "state: \"verified\""),
+        ("table", "state\t\"verified\""),
+    ] {
+        let output = f.cmd(&[&args[..], &["--output", format]].concat());
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(state));
+    }
+    assert!(!f.path("state").exists());
+    assert!(!f.path("store").exists());
+    assert!(!f.path("home/demo").exists());
+}
+
+#[test]
+fn home_verify_reports_invalid_lock_or_trust_input() {
+    let f = Fixture::new();
+    let lock_path = f.path("vug.lock");
+    let trust_path = f.path("home/.config/vug/trust.toml");
+    for (file, label) in [
+        (&lock_path, "invalid lock TOML"),
+        (&trust_path, "invalid trust TOML"),
+    ] {
+        let original = fs::read(file).unwrap();
+        fs::write(file, "schema_version = [").unwrap();
+        let output = f.cmd(&["home", "verify"]);
+        assert_eq!(output.status.code(), Some(254), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["code"], "INVALID_INPUT");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(label), "{stderr}");
+        assert!(
+            stderr.contains(file.file_name().unwrap().to_str().unwrap()),
+            "{stderr}"
+        );
+        fs::write(file, original).unwrap();
+    }
+
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let original = lock
+        .lines()
+        .find(|line| line.starts_with("lock_signature = "))
+        .unwrap();
+    let signature = BASE64_STANDARD.encode([1; 64]);
+    fs::write(
+        lock_path,
+        lock.replace(original, &format!("lock_signature = \"{signature}\"")),
+    )
+    .unwrap();
+    let output = f.cmd(&["home", "verify"]);
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Ed25519 signature"));
+    assert!(!f.path("state").exists());
+}
+
+#[test]
 fn doctor_reports_active_roots_and_detects_missing_pin() {
     let f = Fixture::new();
     let check = || -> Value {
@@ -633,6 +709,18 @@ fn gc_cannot_prune_a_store_using_another_state_directory() {
     assert!(store.join(OBJECT).exists());
     assert!(f.cmd(&args).status.success());
     assert!(store.join(OBJECT).exists());
+
+    let local = f.cmd(&["store", "doctor"]);
+    let other = f
+        .command(&["store", "doctor"])
+        .env("XDG_STATE_HOME", f.path("other-state"))
+        .output()
+        .unwrap();
+    for (output, expected) in [(local, "passed"), (other, "failed")] {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["checks"]["store"], expected);
+    }
 }
 
 #[test]

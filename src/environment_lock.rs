@@ -11,7 +11,7 @@ use vug::nix_cache::{
     Limits, StorePath, parse_hash,
     signed::{self, Object, Origin},
 };
-use vug::starlark::{digest, identifier, lowercase_hex, relative};
+use vug::starlark::{digest, identifier, lowercase_hex, relative, sha256};
 
 use crate::declaration::{Backend, Declaration, check, set};
 
@@ -127,7 +127,7 @@ fn key_name(value: &str) -> bool {
 impl Trust {
     pub fn load(path: &Path, uid: u32) -> Result<Self, String> {
         let mut trust: Self = toml::from_str(&read_owned(path, uid, 0o022, 256 * 1024)?)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("invalid trust TOML ({}): {e}", path.display()))?;
         check(
             trust.schema_version == 1 && !trust.lock_keys.is_empty(),
             || "unsupported trust schema or missing lock keys".into(),
@@ -387,8 +387,11 @@ pub struct ClosureEntry {
 }
 
 impl Lock {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        toml::from_str(&read_file(path, 32 * 1024 * 1024)?).map_err(|e| e.to_string())
+    pub fn load_with_hash(path: &Path) -> Result<(Self, String), String> {
+        let contents = read_file(path, 32 * 1024 * 1024)?;
+        let lock = toml::from_str(&contents)
+            .map_err(|e| format!("invalid lock TOML ({}): {e}", path.display()))?;
+        Ok((lock, sha256(contents.as_bytes())))
     }
 
     pub fn output(&self, package: &str, output: &str) -> &str {
