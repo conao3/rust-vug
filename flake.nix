@@ -51,7 +51,7 @@
               craneLib = inputs.crane.mkLib pkgs;
               args = {
                 pname = "vug";
-                version = "0.2.29";
+                version = "0.3.0";
                 src = ./.;
                 strictDeps = true;
                 LEANFRAN_OFFLINE = "1";
@@ -91,7 +91,7 @@
               craneLib = inputs.crane.mkLib pkgs.pkgsStatic;
               args = {
                 pname = "vug";
-                version = "0.2.29";
+                version = "0.3.0";
                 src = ./.;
                 strictDeps = true;
                 LEANFRAN_OFFLINE = "1";
