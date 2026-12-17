@@ -1,6 +1,17 @@
 import Assay
 import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
 
+private def registryString : Plausible.Gen String := do
+  let chars := "abcdefghijklmnopqrstuvwxyz0123456789+._-".toList
+  return String.ofList (← Plausible.Gen.listOf (Plausible.Gen.elements chars (by decide)))
+
+local instance (priority := high) : Plausible.Arbitrary String where
+  arbitrary := Plausible.Gen.oneOf #[
+    Plausible.String.Arbitrary.arbitrary,
+    registryString,
+    Plausible.Gen.elements ["a", "ab", "abc", "a-b", "1", "1.2", "1.2-rc1"] (by decide)
+  ]
+
 #assay model.validName using
   model.validName_hello
   model.validName_single
@@ -18,12 +29,8 @@ import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
   model.validName_leading_dot
   model.validName_toList
   model.validName_no_slash
-  model.validName_no_upper
   model.validName_nonempty
   model.validName_toList_ne_nil
-  model.packageDir_toList_inj
-  model.packageDir_inj
-  model.packageDir_no_prefix
 
 #assay model.validVersion using
   model.validVersion_example
@@ -42,25 +49,17 @@ import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
   model.validVersion_no_slash
   model.validVersion_nonempty
   model.validVersion_toList_ne_nil
-  model.packageDir_no_prefix
 
 #assay model.shard using
   model.shard_hello
   model.shard_single
   model.shard_two
-  model.shard_empty
   model.packageDir_hello
   model.packageDir_single
   model.versionPath_hello
   model.shard_toList
   model.shard_length
   model.prefixLen
-  model.packageDir_toList
-  model.packageDir_toList_inj
-  model.packageDir_inj
-  model.packageDir_suffix
-  model.packageDir_no_prefix
-  model.versionPath_toList
 
 #assay model.packageDir using
   model.packageDir_hello
@@ -69,9 +68,7 @@ import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
   model.packageDir_toList
   model.packageDir_toList_inj
   model.packageDir_inj
-  model.packageDir_suffix
   model.packageDir_no_prefix
-  model.versionPath_toList
 
 #assay model.versionPath using
   model.versionPath_hello
@@ -82,4 +79,3 @@ import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
   model.packageDir_toList_inj
   model.packageDir_inj
   model.packageDir_suffix
-  model.packageDir_no_prefix

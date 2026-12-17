@@ -67,18 +67,23 @@ Starlark package registry.
   `.leanfran/cache/` — the generated Rust. Both are committed; `make check`
   verifies they are fresh.
 - `audit/` is a separate lake package that audits the deterministic functions
-  with `#assay` (leanassay): every mutant must be killed by at least one
-  collected theorem. `nix develop --command make audit` runs it
-  (`lake -d audit build --wfail`) on the developer's machine after a change
-  to one of these functions or its theorems. `Audit/Version.lean` covers `model.compare`;
+  with `#assay` from [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2). The audit checks whether
+  the selected theorems reject the mutations. `make audit` runs Lake with
+  `--wfail` and requires zero warnings, holes, untested mutants and timeouts.
+  Run `nix develop --command make audit`
+  after changing one of these functions or its theorems.
+  `Audit/Version.lean` covers `model.compare`.
   `Audit/Naming.lean` covers `model.validName`, `model.validVersion`,
-  `model.shard`, `model.packageDir`, and `model.versionPath`. The exit-status
-  constants are outside the audit: a theorem about a constant would only
-  repeat its value.
+  `model.shard`, `model.packageDir`, and `model.versionPath`.
+  It samples arbitrary strings and registry-shaped strings to exercise the
+  path theorems' input requirements.
+  `Audit/Merge.lean` covers `model.classify`, `model.decideMerge`, and
+  `model.originMatches`. The exit-status constants are outside the audit
+  because a theorem about a constant would only repeat its value.
 - `nix develop --command make check` runs `nix fmt -- --ci`,
   `cargo clippy --all-targets -- -D warnings`, `lake -d lean build --wfail`,
-  the generated-file freshness check, and
-  `cargo test`.
+  leankeel proof hygiene for `lean/LeanRustGen/Embed/vug` using
+  `leankeel.toml`, the generated-file freshness check, and `cargo test`.
 - Releases run only from `gh workflow run release.yml --ref master -f
   version_bump=patch`: one run bumps `Cargo.toml`, `Cargo.lock`, and both
   versions in `flake.nix`, pushes the commit with the annotated tag

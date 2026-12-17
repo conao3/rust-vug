@@ -75,9 +75,12 @@ $ nix develop --command make check
 $ nix develop --command make audit
 ```
 
-`make check` runs the format check, clippy, the Lean proof build, the
-generated-file consistency check, and the tests. `make audit` runs leanassay on
-the theorems; run it after changing a generated function or a theorem. `nix build` produces
+`make check` runs the format check, Clippy, the Lean proof build, leankeel proof
+hygiene for `lean/LeanRustGen/Embed/vug` using `leankeel.toml`, the generated-file
+consistency check, and the tests. `make audit` runs [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2) on the theorems and treats audit warnings as errors.
+The audit covers 9 functions and 75 mutants, with 72 killed, 3 stillborn,
+zero holes, zero untested mutants and zero timeouts. Run it after changing a
+generated function or a theorem. `nix build` produces
 `./result/bin/vug`.
 
 ## Release
