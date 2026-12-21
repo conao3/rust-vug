@@ -87,7 +87,8 @@ Starlark package registry.
 - Releases run only from `gh workflow run release.yml --ref master -f
   version_bump=patch`: one run bumps `Cargo.toml`, `Cargo.lock`, and both
   versions in `flake.nix`, pushes the commit with the annotated tag
-  `v<version>`, and attaches `vug-<version>-x86_64-linux-musl.tar.gz`
+  `v<version>`, publishes the crate to crates.io, and attaches
+  `vug-<version>-x86_64-linux-musl.tar.gz`
   (`nix build .#release`) to the GitHub Release. The archive holds the static
   `vug` and `vug-bwrap` (`pkgsStatic.bubblewrap`); the static `vug` is built
   with `VUG_BUNDLED_BWRAP` and runs every sandbox with the `vug-bwrap` next to

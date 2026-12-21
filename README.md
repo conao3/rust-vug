@@ -41,6 +41,14 @@ $ vug home status --profile demo
 These commands require a declaration, signed lock, and per-user trust policy.
 See [User environments](docs/home.md) for the setup and current limits.
 
+## Installation
+
+Install from crates.io with `cargo install vug`. For sandboxed commands,
+install Bubblewrap so that `bwrap` is on your `PATH`.
+
+The [Linux release archive](https://github.com/conao3/rust-vug/releases)
+includes its own `vug-bwrap`. Keep it next to `vug` when unpacking the archive.
+
 ## Documentation
 
 | Document | Contents |
@@ -90,7 +98,8 @@ $ gh workflow run release.yml --ref master -f version_bump=patch
 ```
 
 The release workflow raises the version in `Cargo.toml`, `Cargo.lock`, and
-`flake.nix`, pushes that commit and the tag `v<version>`, and attaches
+`flake.nix`, pushes that commit and the tag `v<version>`, publishes the crate
+to crates.io, and attaches
 `vug-<version>-x86_64-linux-musl.tar.gz` (`nix build .#release`) to the
 GitHub Release. The archive holds `vug` and `vug-bwrap`; unpack both into the
 same directory.

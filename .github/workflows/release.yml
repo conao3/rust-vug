@@ -76,6 +76,8 @@ jobs:
           read -ra files <<< "$VERSION_FILES"
           git commit -m "chore: release $PACKAGE $VERSION" -- "${files[@]}"
           git show HEAD
+      - name: Verify crate
+        run: nix develop --command cargo publish --locked --dry-run
       - name: Build the release archive
         run: nix build .#release -o "$RUNNER_TEMP/release"
       - name: Check the release archive
@@ -154,9 +156,38 @@ jobs:
           name: ${{ env.PACKAGE }}-x86_64-linux-musl
           path: ${{ env.PACKAGE }}-${{ needs.check.outputs.version }}-x86_64-linux-musl.tar.gz
 
+  publish-crates:
+    name: Publish to crates.io
+    needs: [check, tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: v${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.0
+      - run: nix develop --command true
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        id: auth
+      - name: Publish crate
+        env:
+          CRATE: ${{ env.PACKAGE }}
+          VERSION: ${{ needs.check.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          if curl -sf -A "$CRATE-release/1" "https://crates.io/api/v1/crates/$CRATE/$VERSION" >/dev/null; then
+            echo "$CRATE $VERSION is already published"
+          else
+            nix develop --command cargo publish --locked
+          fi
+
   github-release:
     name: Create GitHub Release
-    needs: [check, build-archive]
+    needs: [check, publish-crates, build-archive]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
