@@ -67,7 +67,7 @@ Starlark package registry.
   `.leanfran/cache/` — the generated Rust. Both are committed; `make check`
   verifies they are fresh.
 - `audit/` is a separate lake package that audits the deterministic functions
-  with `#assay` from [leanassay](https://github.com/conao3/lean-leanassay/tree/bec28b8c18267608db23af7d22b989170011a2d2). The audit checks whether
+  with `#assay` from [leanassay](https://github.com/conao3/lean-leanassay/tree/da091b2d76c449ecb2894de1e7f9650c5a2edb0f). The audit checks whether
   the selected theorems reject the mutations. `make audit` runs Lake with
   `--wfail` and requires zero warnings, holes, untested mutants and timeouts.
   Run `nix develop --command make audit`

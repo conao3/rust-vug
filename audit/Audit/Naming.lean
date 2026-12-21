@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.vug.h94a0f4b351753ceb.model
 
 private def registryString : Plausible.Gen String := do
