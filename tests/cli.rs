@@ -9,6 +9,41 @@ fn vug(args: &[&str]) -> Output {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn help_text_matches_current_cli_contract() {
+    let top = vug(&["--help"]);
+    assert!(top.status.success());
+    let top_text = String::from_utf8_lossy(&top.stdout);
+    assert!(
+        top_text.contains("Declarative user environments from signed Nix closures"),
+        "{top_text}"
+    );
+    assert!(top_text.contains("version compare-versions only"), "{top_text}");
+
+    let lock = vug(&["record", "lock", "--help"]);
+    assert!(lock.status.success());
+    let lock_text = String::from_utf8_lossy(&lock.stdout);
+    assert!(
+        lock_text.contains("ID=STORE_PATH:EXECUTABLE[=DRV_PATH]"),
+        "{lock_text}"
+    );
+
+    let plan = vug(&["home", "plan", "--help"]);
+    assert!(plan.status.success());
+    let plan_text = String::from_utf8_lossy(&plan.stdout);
+    for needle in ["--file", "--lock", "--allow-protected"] {
+        assert!(plan_text.contains(needle), "{needle}: {plan_text}");
+    }
+
+    let gc = vug(&["store", "gc", "--help"]);
+    assert!(gc.status.success());
+    let gc_text = String::from_utf8_lossy(&gc.stdout);
+    for needle in ["--profile", "--keep", "--apply"] {
+        assert!(gc_text.contains(needle), "{needle}: {gc_text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn observe_os_cli_requires_a_store_path_and_json_output() {
     let help = vug(&["system", "observe-os", "help"]);
     assert!(help.status.success());

@@ -41,14 +41,14 @@ use version::model::Ordering;
 use vug::declaration;
 use vug::naming;
 
-/// Declarative package manager and system builder.
+/// Declarative user environments from signed Nix closures.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value_t = Output::Json)]
     output: Output,
-    /// Print the parsed inputs to stderr.
+    /// Print the parsed inputs to stderr (version compare-versions only).
     #[arg(long, global = true, overrides_with = "no_debug")]
     debug: bool,
     /// Disable debug output (after --debug).
@@ -213,8 +213,6 @@ const VALUE_OPTIONS: &[&str] = &[
     "--root",
     "--keep",
     "--source-cache-dir",
-    "--directory",
-    "--store-path",
     "--candidate",
     "--os-candidate",
     "--plan",
@@ -591,5 +589,38 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(code);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use clap::CommandFactory as _;
+
+    use super::{Cli, VALUE_OPTIONS};
+
+    fn collect_value_options(command: &clap::Command, out: &mut BTreeSet<String>) {
+        for arg in command.get_arguments() {
+            if let Some(long) = arg.get_long()
+                && arg.get_action().takes_values()
+            {
+                out.insert(format!("--{long}"));
+            }
+        }
+        for subcommand in command.get_subcommands() {
+            if subcommand.get_name() == "help" {
+                continue;
+            }
+            collect_value_options(subcommand, out);
+        }
+    }
+
+    #[test]
+    fn value_options_match_clap_command() {
+        let mut actual = BTreeSet::new();
+        collect_value_options(&Cli::command(), &mut actual);
+        let listed: BTreeSet<String> = VALUE_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(listed, actual);
     }
 }

@@ -36,8 +36,8 @@ pub struct LockArgs {
     /// Nix secret key file (NAME:BASE64) that signs the lock.
     #[arg(long)]
     signing_key: PathBuf,
-    /// Fixed runtime tool as ID=STORE_PATH:EXECUTABLE (repeatable; vug is required).
-    #[arg(long = "runtime", value_name = "ID=STORE_PATH:EXECUTABLE")]
+    /// Fixed runtime tool as ID=STORE_PATH:EXECUTABLE[=DRV_PATH] (repeatable; vug is required).
+    #[arg(long = "runtime", value_name = "ID=STORE_PATH:EXECUTABLE[=DRV_PATH]")]
     runtime: Vec<String>,
     /// Trust configuration (default: $XDG_CONFIG_HOME/vug/trust.toml).
     #[arg(long)]

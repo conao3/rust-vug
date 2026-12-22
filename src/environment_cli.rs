@@ -24,23 +24,29 @@ pub enum HomeCommands {
     Plan(HomePlanArgs),
     /// Verify a declaration's signed lock and local inputs without planning or applying.
     Verify {
+        /// Path to the declaration file.
         #[arg(long, default_value = "vug.star")]
         file: PathBuf,
+        /// Path to the signed lock file (default: vug.lock next to the declaration).
         #[arg(long)]
         lock: Option<PathBuf>,
     },
     /// Apply an existing plan using an independent user service.
     Apply {
+        /// Path to the saved plan JSON file.
         #[arg(long)]
         plan: PathBuf,
+        /// Wait for the detached apply worker to finish.
         #[arg(long)]
         wait: bool,
     },
     /// Report a profile or operation's status.
     #[command(group(clap::ArgGroup::new("selector").required(true).args(["operation", "profile"])))]
     Status {
+        /// Operation ID to inspect.
         #[arg(long)]
         operation: Option<String>,
+        /// Profile ID to inspect.
         #[arg(long)]
         profile: Option<String>,
     },
@@ -48,29 +54,37 @@ pub enum HomeCommands {
     Rollback {
         #[command(flatten)]
         plan: HomePlanArgs,
+        /// Retained generation number to roll back to.
         #[arg(long)]
         generation: u64,
     },
     /// Resume recovery for a stopped operation.
     Recover {
+        /// Operation ID to recover.
         #[arg(long)]
         operation: String,
+        /// Wait for the detached recovery worker to finish.
         #[arg(long)]
         wait: bool,
     },
     /// Invoke a shell or command with the active generation on PATH.
     Dev {
+        /// Path to the declaration file.
         #[arg(long, default_value = "vug.star")]
         file: PathBuf,
+        /// Command and arguments to run inside the environment.
         #[arg(last = true)]
         argv: Vec<OsString>,
     },
     /// Run a command from the applied declaration.
     Run {
+        /// Path to the declaration file.
         #[arg(long, default_value = "vug.star")]
         file: PathBuf,
+        /// Declared command ID to execute.
         #[arg(long)]
         command: String,
+        /// Arguments passed to the declared command.
         #[arg(last = true)]
         argv: Vec<OsString>,
     },
@@ -78,10 +92,13 @@ pub enum HomeCommands {
 
 #[derive(Args)]
 pub struct HomePlanArgs {
+    /// Path to the declaration file.
     #[arg(long, default_value = "vug.star")]
     file: PathBuf,
+    /// Path to the signed lock file (default: vug.lock next to the declaration).
     #[arg(long)]
     lock: Option<PathBuf>,
+    /// Protected unit name allowed to change in this plan (repeatable).
     #[arg(long)]
     allow_protected: Vec<String>,
 }
@@ -106,16 +123,20 @@ pub struct SwitchArgs {
 
 #[derive(Args)]
 pub struct GcArgs {
+    /// Profile ID whose generations to inspect or collect.
     #[arg(long)]
     profile: String,
+    /// Number of recent generations to keep (minimum 1).
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
     keep: u64,
+    /// Delete unreferenced generations and owned store paths instead of dry-running.
     #[arg(long)]
     apply: bool,
 }
 
 #[derive(Args)]
 pub struct DoctorArgs {
+    /// Path to the declaration file.
     #[arg(long, default_value = "vug.star")]
     file: PathBuf,
 }
