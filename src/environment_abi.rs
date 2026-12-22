@@ -428,6 +428,16 @@ pub fn check_fhs<'a>(
         let actual_source = store
             .actual(&source)
             .ok_or_else(|| format!("FHS library {} is not in the store", source.display()))?;
+        match fs::symlink_metadata(&actual_source) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect FHS library {}: {e}",
+                    source.display()
+                ));
+            }
+        }
         let meta = fs::metadata(&actual_source)
             .map_err(|e| format!("cannot inspect FHS library {}: {e}", source.display()))?;
         let files: Vec<PathBuf> = if meta.is_dir() {
