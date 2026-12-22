@@ -524,7 +524,7 @@ fn inspect(
         policy_approval: false,
     };
     let parts: Vec<_> = entry.path.split('/').collect();
-    if !entry.path.starts_with("packages/") {
+    if !model::in_packages(&entry.path) {
         reasons.push(Reason::path("outside_packages", &entry.path));
         return Ok(change);
     }
