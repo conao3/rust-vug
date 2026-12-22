@@ -15,10 +15,10 @@ use vug::starlark::{relative, sha256};
 
 use crate::environment::{E, Failure};
 
-const DIR: OFlags = OFlags::RDONLY
+const ROOT_DIR: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW);
+    .union(OFlags::DIRECTORY);
+const DIR: OFlags = ROOT_DIR.union(OFlags::NOFOLLOW);
 const MAX_COMPARE: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +78,7 @@ fn parts(path: &str) -> Result<Vec<&str>, E> {
 fn parent<'a>(root: &Path, path: &'a str, create: bool) -> Result<Parent<'a>, E> {
     let parts = parts(path)?;
     let (leaf, parents) = parts.split_last().unwrap();
-    let mut dir = open(root, DIR, Mode::empty()).map_err(Failure::io)?;
+    let mut dir = open(root, ROOT_DIR, Mode::empty()).map_err(Failure::io)?;
     let mut identities = Vec::with_capacity(parts.len());
     let mut missing = 0;
     for (index, &component) in parents.iter().enumerate() {
@@ -114,39 +114,56 @@ fn leaf(p: &Parent<'_>) -> Result<Leaf, E> {
     if p.missing != 0 {
         return Ok(Leaf::Missing);
     }
-    match statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match openat(&p.dir, p.leaf, flags, Mode::empty()) {
         Err(Errno::NOENT) => Ok(Leaf::Missing),
-        Err(error) => Err(Failure::io(error)),
-        Ok(meta) => match meta.st_mode & libc::S_IFMT {
-            libc::S_IFLNK => {
-                use std::os::unix::ffi::OsStringExt;
-                let target = readlinkat(&p.dir, p.leaf, Vec::new()).map_err(Failure::io)?;
-                Ok(Leaf::Symlink(PathBuf::from(std::ffi::OsString::from_vec(
+        Err(Errno::LOOP) => {
+            use std::os::unix::ffi::OsStringExt;
+            match readlinkat(&p.dir, p.leaf, Vec::new()) {
+                Ok(target) => Ok(Leaf::Symlink(PathBuf::from(std::ffi::OsString::from_vec(
                     target.into_bytes(),
-                ))))
+                )))),
+                Err(Errno::NOENT) => Ok(Leaf::Missing),
+                Err(Errno::INVAL) => Ok(Leaf::Other),
+                Err(error) => Err(Failure::io(error)),
             }
-            libc::S_IFREG if meta.st_size >= 0 && (meta.st_size as u64) <= MAX_COMPARE => {
-                let fd = openat(
-                    &p.dir,
-                    p.leaf,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                    Mode::empty(),
-                )
-                .map_err(Failure::io)?;
-                let file = File::from(fd);
-                let mut data = Vec::new();
-                file.take(MAX_COMPARE + 1)
-                    .read_to_end(&mut data)
-                    .map_err(Failure::io)?;
-                Ok(Leaf::Regular(format!(
-                    "{}:{}:{}",
-                    meta.st_dev,
-                    meta.st_ino,
-                    sha256(&data)
-                )))
+        }
+        Ok(fd) => {
+            let meta = fstat(&fd).map_err(Failure::io)?;
+            match meta.st_mode & libc::S_IFMT {
+                libc::S_IFREG if meta.st_size >= 0 && (meta.st_size as u64) <= MAX_COMPARE => {
+                    let file = File::from(fd);
+                    let mut data = Vec::new();
+                    file.take(MAX_COMPARE + 1)
+                        .read_to_end(&mut data)
+                        .map_err(Failure::io)?;
+                    if (data.len() as u64) > MAX_COMPARE {
+                        return Ok(Leaf::Other);
+                    }
+                    Ok(Leaf::Regular(format!(
+                        "{}:{}:{}",
+                        meta.st_dev,
+                        meta.st_ino,
+                        sha256(&data)
+                    )))
+                }
+                _ => Ok(Leaf::Other),
             }
-            _ => Ok(Leaf::Other),
-        },
+        }
+        Err(open_error @ (Errno::NXIO | Errno::OPNOTSUPP | Errno::ACCESS | Errno::ISDIR)) => {
+            match statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(Leaf::Missing),
+                Ok(meta)
+                    if (meta.st_mode & libc::S_IFMT) != libc::S_IFREG
+                        || meta.st_size < 0
+                        || (meta.st_size as u64) > MAX_COMPARE =>
+                {
+                    Ok(Leaf::Other)
+                }
+                _ => Err(Failure::io(open_error)),
+            }
+        }
+        Err(error) => Err(Failure::io(error)),
     }
 }
 
@@ -341,20 +358,85 @@ pub fn desktop_entry(state: &Path, entry: &vug::declaration::DesktopEntry) -> Re
 
 pub fn private_dir(path: &Path, uid: u32, write: bool) -> Result<bool, E> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let check = |meta: &fs::Metadata| {
+        if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700 {
+            Ok(true)
+        } else {
+            Err(Failure::invalid(format!(
+                "expected UID-owned mode 0700 directory: {}",
+                path.display()
+            )))
+        }
+    };
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700 => Ok(true),
-        Ok(_) => Err(Failure::invalid(format!(
-            "expected UID-owned mode 0700 directory: {}",
-            path.display()
-        ))),
+        Ok(meta) => check(&meta),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !write => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .map_err(Failure::io)?;
-            Ok(true)
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(path).map_err(Failure::io)?;
+                    check(&meta)
+                }
+                Err(e) => Err(Failure::io(e)),
+            }
         }
         Err(error) => Err(Failure::io(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    #[test]
+    fn snapshot_accepts_a_symlinked_home_while_rejecting_child_symlink_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = dir.path().join("real-home");
+        fs::create_dir_all(real_home.join(".config")).unwrap();
+        fs::write(
+            real_home.join(".config/demo.conf"),
+            "hello
+",
+        )
+        .unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, real_home.join(".linked")).unwrap();
+
+        let home_link = dir.path().join("home-link");
+        std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+
+        let snap = snapshot(&home_link, ".config/demo.conf").unwrap();
+        assert!(matches!(snap.leaf, Leaf::Regular(_)));
+        assert!(!snap.backup);
+
+        let err = snapshot(&home_link, ".linked/demo.conf").unwrap_err();
+        assert_eq!(err.code, "OWNERSHIP_CONFLICT");
+    }
+
+    #[test]
+    fn concurrent_private_dir_creation_succeeds_on_both_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::getuid() };
+        for round in 0..16 {
+            let target = dir.path().join(format!("race-{round}"));
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let target = target.clone();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        private_dir(&target, uid, true)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert!(handle.join().unwrap().unwrap());
+            }
+        }
     }
 }

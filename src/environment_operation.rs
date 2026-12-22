@@ -43,6 +43,12 @@ struct Status {
     recovery_attempt: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login_invocation: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sequence: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Deserialize, Serialize)]
@@ -148,6 +154,22 @@ pub fn boot_id() -> Result<String, E> {
         .to_owned())
 }
 
+fn next_sequence(host: &Host) -> Result<u64, E> {
+    let dir = host.state.join("operations");
+    files::private_dir(&dir, host.uid, true)?;
+    let path = dir.join("last-sequence");
+    let current = match fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse::<u64>().map_err(Failure::io)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(Failure::io(e)),
+    };
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| Failure::io("operation sequence counter exhausted"))?;
+    env::save(&path, next.to_string().as_bytes())?;
+    Ok(next)
+}
+
 fn opdir(host: &Host, id: &str) -> Result<PathBuf, E> {
     if !operation_id(id) {
         return Err(Failure::invalid("invalid operation UUID"));
@@ -214,6 +236,7 @@ impl Operation {
                         .login
                         .as_ref()
                         .and_then(|_| std::env::var("INVOCATION_ID").ok()),
+                    sequence: next_sequence(host)?,
                 },
                 0,
             )
@@ -312,7 +335,35 @@ fn read_events(dir: &Path) -> Result<Vec<Event>, E> {
         return Ok(vec![]);
     }
     let data = crate::environment_lock::read_file(&path, 32 * 1024 * 1024).map_err(Failure::io)?;
-    data.lines()
+    parse_events(&data)
+}
+
+fn parse_events(data: &str) -> Result<Vec<Event>, E> {
+    if data.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(body) = data.strip_suffix('\n') {
+        if body.is_empty() {
+            return Ok(vec![]);
+        }
+        let lines: Vec<&str> = body.split('\n').collect();
+        let mut events = Vec::with_capacity(lines.len());
+        for &line in &lines[..lines.len() - 1] {
+            events.push(serde_json::from_str(line).map_err(Failure::io)?);
+        }
+        if let Ok(last) = serde_json::from_str(lines[lines.len() - 1]) {
+            events.push(last);
+        }
+        return Ok(events);
+    }
+    let Some((complete, _incomplete_tail)) = data.rsplit_once('\n') else {
+        return Ok(vec![]);
+    };
+    if complete.is_empty() {
+        return Ok(vec![]);
+    }
+    complete
+        .split('\n')
         .map(|line| serde_json::from_str(line).map_err(Failure::io))
         .collect()
 }
@@ -355,17 +406,24 @@ fn workers(host: &Host) -> Result<Vec<(PathBuf, Status)>, E> {
     let mut result = vec![];
     for item in entries {
         let item = item.map_err(Failure::io)?;
-        if !item.file_type().map_err(Failure::io)?.is_dir()
-            || !item.path().join("status.json").exists()
-        {
+        let path = item.path();
+        if !item.file_type().map_err(Failure::io)?.is_dir() || !path.join("status.json").exists() {
             continue;
         }
-        result.push((item.path(), read_status(host, &item.path())?));
+        match read_status(host, &path) {
+            Ok(status) => result.push((path, status)),
+            Err(error) => {
+                eprintln!(
+                    "ignoring unreadable operation {}: {}",
+                    path.display(),
+                    error.message
+                );
+            }
+        }
     }
-    result.sort_by_key(|(path, _)| {
-        fs::metadata(path.join("status.json"))
-            .and_then(|m| m.modified())
-            .ok()
+    result.sort_by(|(_, left), (_, right)| {
+        (left.sequence, left.operation_id.as_str())
+            .cmp(&(right.sequence, right.operation_id.as_str()))
     });
     Ok(result)
 }
@@ -525,6 +583,7 @@ pub fn apply_plan(
     match from_dir(host, &id, false, wait) {
         Ok(result) => Ok(result),
         Err(error) if os.is_some() => {
+            let _guard = host.exclusive()?;
             let mut op = Operation::load(host, &id, false)?;
             if !op.dir.join("status.json").exists() {
                 op.status.finish("aborted", Some(&error));
@@ -626,6 +685,7 @@ fn finish(
                     }
                 }
             } else {
+                cleanup_unswitched_generation(host, op);
                 op.status.finish("aborted", Some(&error));
             }
         }
@@ -633,6 +693,63 @@ fn finish(
     op.status.active_generation = host.current(op.plan.id())?;
     op.snapshot()?;
     Ok(op.status.result_exit_code.unwrap())
+}
+
+fn cleanup_unswitched_generation(host: &Host, op: &Operation) {
+    if !op.plan.fixed.forward {
+        return;
+    }
+    let reserved_here = read_events(&op.dir).is_ok_and(|events| {
+        events
+            .iter()
+            .any(|e| e.target == "generation" && e.event == "done" && e.phase != "recovering")
+    });
+    if !reserved_here {
+        return;
+    }
+    let Ok(current) = host.current(op.plan.id()) else {
+        return;
+    };
+    if current == Some(op.plan.fixed.to_generation) {
+        return;
+    }
+    if let Ok(dir) = host.generation(op.plan.id(), op.plan.fixed.to_generation)
+        && dir.exists()
+        && fs::remove_dir_all(&dir).is_ok()
+        && let Some(parent) = dir.parent()
+    {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
+    }
+}
+
+fn sync_tree(path: &Path) -> Result<(), E> {
+    use rustix::fs::{Mode, OFlags, fsync, open};
+    let meta = fs::symlink_metadata(path).map_err(Failure::io)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(Failure::io)? {
+            let entry = entry.map_err(Failure::io)?;
+            sync_tree(&entry.path())?;
+        }
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(Failure::io)?;
+        fsync(&fd).map_err(Failure::io)?;
+    } else if meta.is_file() {
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(Failure::io)?;
+        fsync(&fd).map_err(Failure::io)?;
+    }
+    Ok(())
 }
 
 fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
@@ -857,7 +974,14 @@ fn prepare(host: &Host, checked: &Checked, target: &Manifest, dir: &Path) -> Res
     env::save_read_only(
         &dir.join("manifest.json"),
         &serde_json::to_vec(target).map_err(Failure::io)?,
-    )
+    )?;
+    sync_tree(dir)?;
+    if let Some(parent) = dir.parent() {
+        File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(Failure::io)?;
+    }
+    Ok(())
 }
 
 pub fn actual_store(host: &Host, backend: Backend, logical: &Path) -> PathBuf {
@@ -963,12 +1087,14 @@ fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
     let attempted = |target: &str| {
         events
             .iter()
-            .any(|e| e.target == target && e.event == "intent" && e.phase != "recovering")
+            .rev()
+            .find(|e| e.target == target && e.phase != "recovering")
+            .is_some_and(|e| e.event != "error" || e.code.as_deref() == Some("IO_ERROR"))
     };
     let plan = op.plan.clone();
     let reverse = |path: &str, previous: &files::Snapshot, proposed: &Leaf| -> Result<(), E> {
         let actual = files::snapshot(&host.home, path)?;
-        if actual.leaf == previous.leaf && !actual.backup {
+        if (actual.leaf == previous.leaf && !actual.backup) || actual.leaf != *proposed {
             return Ok(());
         }
         files::switch(
@@ -1119,4 +1245,41 @@ fn plan_protected(plans: &[units::UnitPlan]) -> impl Iterator<Item = &str> {
         .iter()
         .filter(|u| u.protected)
         .map(|u| u.name.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_events_discards_only_an_incomplete_or_corrupt_final_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let line1 = r#"{"seq":1,"at":"2026-12-22T00:00:00Z","phase":"switching","event":"intent","target":"current","code":null}"#;
+        let line2 = r#"{"seq":2,"at":"2026-12-22T00:00:01Z","phase":"switching","event":"done","target":"current","code":null}"#;
+
+        fs::write(
+            dir.path().join("events.jsonl"),
+            format!("{line1}\n{line2}\n{{\"seq\":3,\"at\":"),
+        )
+        .unwrap();
+        let events = read_events(dir.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[1].seq, 2);
+
+        fs::write(
+            dir.path().join("events.jsonl"),
+            format!("{line1}\n{line2}\n{{\"seq\":3,\"corrupt\n"),
+        )
+        .unwrap();
+        let events = read_events(dir.path()).unwrap();
+        assert_eq!(events.len(), 2);
+
+        fs::write(
+            dir.path().join("events.jsonl"),
+            format!("{{\"seq\":1,\"corrupt\n{line2}\n"),
+        )
+        .unwrap();
+        assert!(read_events(dir.path()).is_err());
+    }
 }

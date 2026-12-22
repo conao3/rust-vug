@@ -1336,3 +1336,186 @@ fn internal_signal_delivers_usr1_and_refuses_process_groups() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(target.wait().unwrap().code(), Some(23));
 }
+
+#[test]
+fn recovery_tolerates_truncated_journal_tail_and_skips_precondition_failed_backup_target() {
+    let f = Fixture::new();
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+
+    fs::write(f.path("demo.txt"), "version 2\n").unwrap();
+    let plan = f.plan();
+    let id = "00000000-0000-4000-8000-000000000002";
+    let op_dir = f.path(&format!("state/vug/operations/{id}"));
+    fs::create_dir_all(&op_dir).unwrap();
+    fs::set_permissions(&op_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(op_dir.join("plan.json"), &plan).unwrap();
+
+    // Simulate an operation interrupted right after switching `current` to generation 2
+    // and hitting `PRECONDITIONS_CHANGED` on `file:demo` because `demo.backup` appeared,
+    // followed by a truncated trailing event line on power loss.
+    let gen2 = f.path("state/vug/profiles/fixture/generations/2");
+    fs::create_dir_all(gen2.join("roots")).unwrap();
+    fs::set_permissions(&gen2, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(gen2.join("roots"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.path("state/vug/profiles/fixture/last-generation"), "2").unwrap();
+    let current_link = f.path("state/vug/profiles/fixture/current");
+    fs::remove_file(&current_link).unwrap();
+    std::os::unix::fs::symlink("generations/2", &current_link).unwrap();
+    fs::write(f.path("home/demo.backup"), "user backup\n").unwrap();
+
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    let plan_json: Value = serde_json::from_slice(&plan).unwrap();
+    let status = json!({
+        "schema_version": 1,
+        "operation_id": id,
+        "plan_id": plan_json["plan_id"],
+        "profile": "fixture",
+        "state": "needs_recovery",
+        "phase": "finished",
+        "code": "IO_ERROR",
+        "result_exit_code": 255,
+        "from_generation": 1,
+        "to_generation": 2,
+        "active_generation": 2,
+        "journal": format!("operations/{id}/events.jsonl"),
+        "units": [],
+        "avoided_local_builds": [],
+        "recovery": {"action": "recover", "operation_id": id},
+        "detail": Value::Null,
+        "boot_id": boot,
+        "recovery_attempt": 0,
+        "sequence": 2,
+    });
+    fs::write(
+        op_dir.join("status.json"),
+        serde_json::to_vec(&status).unwrap(),
+    )
+    .unwrap();
+    let events = concat!(
+        r#"{"seq":1,"at":"2026-12-22T00:00:00Z","phase":"switching","event":"intent","target":"current","code":null}"#,
+        "\n",
+        r#"{"seq":2,"at":"2026-12-22T00:00:00Z","phase":"switching","event":"done","target":"current","code":null}"#,
+        "\n",
+        r#"{"seq":3,"at":"2026-12-22T00:00:01Z","phase":"switching","event":"intent","target":"file:demo","code":null}"#,
+        "\n",
+        r#"{"seq":4,"at":"2026-12-22T00:00:01Z","phase":"switching","event":"error","target":"file:demo","code":"PRECONDITIONS_CHANGED"}"#,
+        "\n",
+        r#"{"seq":5,"at":"#
+    );
+    fs::write(op_dir.join("events.jsonl"), events).unwrap();
+
+    let recover = f.cmd(&["__home-worker", "recover", id]);
+    assert_eq!(recover.status.code(), Some(255), "{recover:?}");
+    let checked = f.cmd(&["home", "status", "--operation", id]);
+    assert!(checked.status.success(), "{checked:?}");
+    let final_status: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(final_status["state"], "rolled_back", "{final_status}");
+    assert_eq!(final_status["active_generation"], 1);
+}
+
+#[test]
+fn corrupt_operation_status_is_skipped_mtime_reversal_keeps_order_and_abort_cleans_generation() {
+    let f = Fixture::new();
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+
+    let corrupt_dir = f.path("state/vug/operations/00000000-0000-4000-8000-000000000999");
+    fs::create_dir_all(&corrupt_dir).unwrap();
+    fs::set_permissions(&corrupt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(corrupt_dir.join("status.json"), "{corrupt json").unwrap();
+
+    fs::write(f.path("demo.txt"), "version 2\n").unwrap();
+    let (out2, status2) = f.perform(&f.plan(), 2);
+    assert!(out2.status.success(), "{out2:?}");
+    assert_eq!(status2["active_generation"], 2);
+
+    fs::write(f.path("demo.txt"), "version 3\n").unwrap();
+    let (out3, status3) = f.perform(&f.plan(), 3);
+    assert!(out3.status.success(), "{out3:?}");
+    assert_eq!(status3["active_generation"], 3);
+
+    // Reverse mtime on operation 1 vs operation 3 so mtime sorting would get the wrong latest op.
+    let op1_status =
+        f.path("state/vug/operations/00000000-0000-4000-8000-000000000001/status.json");
+    let op3_status =
+        f.path("state/vug/operations/00000000-0000-4000-8000-000000000003/status.json");
+    fs::File::open(&op3_status)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)),
+        )
+        .unwrap();
+    fs::File::open(&op1_status)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000),
+            ),
+        )
+        .unwrap();
+
+    let prof = f.cmd(&["home", "status", "--profile", "fixture"]);
+    assert!(prof.status.success(), "{prof:?}");
+    let prof_json: Value = serde_json::from_slice(&prof.stdout).unwrap();
+    assert_eq!(
+        prof_json["latest"]["operation_id"],
+        "00000000-0000-4000-8000-000000000003"
+    );
+
+    let gc = f.cmd(&["store", "gc", "--profile", "fixture", "--keep", "1"]);
+    assert!(gc.status.success(), "{gc:?}");
+    let gc_json: Value = serde_json::from_slice(&gc.stdout).unwrap();
+    let kept: Vec<u64> = gc_json["retained_generations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert!(kept.contains(&2) && kept.contains(&3), "{gc_json}");
+
+    // Now test aborted forward apply cleanup: tamper with the private store object after planning
+    // so fetching/rechecking aborts after `reserve` created generation 4.
+    fs::write(f.path("demo.txt"), "version 4\n").unwrap();
+    let plan4 = f.plan();
+    fs::write(f.path("demo.txt"), "changed after plan\n").unwrap();
+    let (aborted_out, aborted_status) = f.perform(&plan4, 4);
+    assert_eq!(aborted_out.status.code(), Some(254));
+    assert_eq!(aborted_status["state"], "aborted");
+    assert!(!f.path("state/vug/profiles/fixture/generations/4").exists());
+}
+
+#[test]
+fn symlinked_home_directory_plans_and_applies_cleanly() {
+    let f = Fixture::new();
+    let home_link = f.path("home-symlink");
+    std::os::unix::fs::symlink(f.path("home"), &home_link).unwrap();
+
+    let mut plan_cmd = f.command(&["home", "plan"]);
+    plan_cmd.env("HOME", &home_link);
+    let plan_out = plan_cmd.output().unwrap();
+    assert!(plan_out.status.success(), "{plan_out:?}");
+
+    let id = "00000000-0000-4000-8000-000000000010";
+    let dir = f.path(&format!("state/vug/operations/{id}"));
+    for p in [
+        f.path("state/vug"),
+        f.path("state/vug/operations"),
+        dir.clone(),
+    ] {
+        fs::create_dir_all(&p).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(dir.join("plan.json"), &plan_out.stdout).unwrap();
+
+    let mut worker_cmd = f.command(&["__home-worker", "apply", id]);
+    worker_cmd.env("HOME", &home_link);
+    let worker_out = worker_cmd.output().unwrap();
+    assert!(worker_out.status.success(), "{worker_out:?}");
+    assert_eq!(
+        fs::read_to_string(home_link.join("demo")).unwrap(),
+        "version 1\n"
+    );
+}

@@ -110,6 +110,10 @@ impl Host {
         Self::with_paths(uid, ctx, home)
     }
     fn with_paths(uid: u32, ctx: Context, home: PathBuf) -> Result<Self, E> {
+        let home = fs::canonicalize(&home).map_err(Failure::invalid)?;
+        if home == Path::new("/") {
+            return Err(Failure::invalid("HOME must name the user's home directory"));
+        }
         let state = host::xdg("XDG_STATE_HOME", &home, ".local/state")?.join("vug");
         let store = host::xdg("XDG_DATA_HOME", &home, ".local/share")?.join("vug/nix-store");
         let trust = host::xdg("XDG_CONFIG_HOME", &home, ".config")?.join("vug/trust.toml");
@@ -439,7 +443,7 @@ pub struct Fixed {
     host_policy_digest: String,
     pub from_generation: Option<u64>,
     pub to_generation: u64,
-    forward: bool,
+    pub forward: bool,
     pub allow_protected: BTreeSet<String>,
     outputs: Vec<Output>,
     pub files: Vec<FilePlan>,

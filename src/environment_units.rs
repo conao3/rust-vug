@@ -311,10 +311,18 @@ pub fn plan(
         return Ok((vec![], BTreeMap::new(), BTreeMap::new()));
     }
     let paths = host::systemctl(&["show", "--property=UnitPath", "--value"])?;
-    if !paths
-        .split_ascii_whitespace()
-        .any(|p| Path::new(p) == host.home.join(SYSTEMD_DIR))
-    {
+    let managed = host.home.join(SYSTEMD_DIR);
+    let matches_managed = |entry: &str| {
+        let path = Path::new(entry);
+        path == managed
+            || entry
+                .strip_suffix(SYSTEMD_DIR)
+                .map(|prefix| prefix.trim_end_matches('/'))
+                .filter(|prefix| !prefix.is_empty())
+                .and_then(|prefix| std::fs::canonicalize(prefix).ok())
+                .is_some_and(|canon| canon == host.home)
+    };
+    if !paths.split_ascii_whitespace().any(matches_managed) {
         return Err(Failure::invalid(
             "systemd user unit path does not include the managed directory",
         ));
