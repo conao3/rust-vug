@@ -62,7 +62,7 @@ pub fn definition(
     let mut config = format!(
         "[Service]\nType=oneshot\nUMask=0077\nLimitCORE=0\nTimeoutStartSec=30s\nExecStart={exec}\n"
     );
-    units::fixed_environment(host, &mut config);
+    units::fixed_environment(host, &mut config)?;
     if profile.store_backend == Backend::VugOwned {
         units::bind_outputs(
             host,

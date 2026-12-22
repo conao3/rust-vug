@@ -104,22 +104,57 @@ pub fn exec(values: &[String]) -> String {
     )
 }
 
-pub fn fixed_environment(host: &Host, config: &mut String) {
+pub fn fixed_environment(host: &Host, config: &mut String) -> Result<(), E> {
+    let config_home = host
+        .trust
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| Failure::invalid("trust directory has no XDG_CONFIG_HOME parent"))?;
+    let state_home = host
+        .state
+        .parent()
+        .ok_or_else(|| Failure::invalid("state directory has no XDG_STATE_HOME parent"))?;
+    let data_home = host
+        .store
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| Failure::invalid("store directory has no XDG_DATA_HOME parent"))?;
     for (key, path) in [
         ("HOME", host.home.as_path()),
-        (
-            "XDG_CONFIG_HOME",
-            host.trust.parent().unwrap().parent().unwrap(),
-        ),
-        ("XDG_STATE_HOME", host.state.parent().unwrap()),
-        (
-            "XDG_DATA_HOME",
-            host.store.parent().unwrap().parent().unwrap(),
-        ),
+        ("XDG_CONFIG_HOME", config_home),
+        ("XDG_STATE_HOME", state_home),
+        ("XDG_DATA_HOME", data_home),
     ] {
         let setting = escaped(&format!("{key}={}", path.display()));
         writeln!(config, "Environment={setting}").unwrap();
     }
+    Ok(())
+}
+
+fn split_unit_path(raw: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some(' ') | Some('\t') | Some('\\') => {
+                    current.push(chars.next().unwrap());
+                }
+                _ => current.push(c),
+            }
+        } else if c.is_ascii_whitespace() {
+            if !current.is_empty() {
+                result.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(c);
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    result
 }
 
 pub fn build(host: &Host, checked: &Checked, n: u64) -> Result<BTreeMap<String, ManagedUnit>, E> {
@@ -322,7 +357,7 @@ pub fn plan(
                 .and_then(|prefix| std::fs::canonicalize(prefix).ok())
                 .is_some_and(|canon| canon == host.home)
     };
-    if !paths.split_ascii_whitespace().any(matches_managed) {
+    if !split_unit_path(&paths).iter().any(|entry| matches_managed(entry)) {
         return Err(Failure::invalid(
             "systemd user unit path does not include the managed directory",
         ));

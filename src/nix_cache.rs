@@ -474,41 +474,71 @@ fn fetch<R: Read>(
     fetch_entries(closure.entries.iter(), closure.limits, &parent, get)
 }
 
+pub(super) enum FetchError {
+    Transport(String),
+    Invalid(String),
+}
+
+impl FetchError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transport(message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
 fn fetch_entries<'a, R: Read>(
     entries: impl IntoIterator<Item = &'a NarInfo>,
     limits: Limits,
     parent: &Path,
     get: impl Fn(&str) -> Result<R, String>,
 ) -> Result<TempDir, String> {
+    fetch_entries_typed(entries, limits, parent, get).map_err(FetchError::into_message)
+}
+
+fn fetch_entries_typed<'a, R: Read>(
+    entries: impl IntoIterator<Item = &'a NarInfo>,
+    limits: Limits,
+    parent: &Path,
+    get: impl Fn(&str) -> Result<R, String>,
+) -> Result<TempDir, FetchError> {
     let staging = tempfile::Builder::new()
         .prefix("vug-nix-")
         .tempdir_in(parent)
-        .map_err(|e| format!("create NAR staging directory: {e}"))?;
+        .map_err(|e| FetchError::Transport(format!("create NAR staging directory: {e}")))?;
     let dir = open(
         staging.path(),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| format!("open NAR staging directory: {e}"))?;
+    .map_err(|e| FetchError::Transport(format!("open NAR staging directory: {e}")))?;
     let mut remaining = limits.total_file_bytes;
     for info in entries {
         let transfer_limit = remaining.min(limits.file_bytes);
         if info.file_size.is_some_and(|size| size > transfer_limit) {
-            return Err(format!(
+            return Err(FetchError::Invalid(format!(
                 "{}: NAR exceeds remaining transfer size limit",
                 info.store_path
-            ));
+            )));
         }
-        let response = get(&info.url).map_err(|e| format!("{}: {e}", info.store_path))?;
+        let response =
+            get(&info.url).map_err(|e| FetchError::Transport(format!("{}: {e}", info.store_path)))?;
         let (archive, transferred) = verified_nar(response, info, transfer_limit, staging.path())
-            .map_err(|e| format!("{}: {e}", info.store_path))?;
+            .map_err(|e| {
+                let message = format!("{}: {e}", info.store_path);
+                if e.kind() == io::ErrorKind::InvalidData {
+                    FetchError::Invalid(message)
+                } else {
+                    FetchError::Transport(message)
+                }
+            })?;
         remaining -= transferred;
         nar::unpack(
             BufReader::new(archive),
             &dir,
             OsStr::new(info.store_path.basename()),
         )
-        .map_err(|e| format!("{}: unpack NAR: {e}", info.store_path))?;
+        .map_err(|e| FetchError::Invalid(format!("{}: unpack NAR: {e}", info.store_path)))?;
     }
     Ok(staging)
 }

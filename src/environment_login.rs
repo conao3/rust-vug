@@ -89,7 +89,7 @@ pub fn watcher(host: &Host, checked: &Checked, generation: u64) -> Result<Manage
         "[Service]\nType=exec\nRestart=always\nRestartSec=5s\nUMask=0077\nLimitCORE=0\nExecStart={}\n",
         units::exec(&start),
     );
-    units::fixed_environment(host, &mut config);
+    units::fixed_environment(host, &mut config)?;
     if profile.store_backend == Backend::VugOwned {
         units::bind_outputs(host, checked, vec![&fixed.store_path], &mut config)?;
     }
@@ -221,10 +221,14 @@ pub fn watch(host: &Host, profile: &str) -> Result<(), E> {
 pub fn claim(host: &Host, profile: &str, session: &Session) -> Result<bool, E> {
     let receipt = host.profile(profile)?.join("last-login.json");
     match std::fs::symlink_metadata(&receipt) {
-        Ok(_) if !session.is_newer_than(&env::read_json::<Session>(&receipt)?.stamp) => {
-            return Ok(false);
-        }
-        Ok(_) => (),
+        Ok(_) => match env::read_json::<Session>(&receipt) {
+            Ok(previous) if !session.is_newer_than(&previous.stamp) => return Ok(false),
+            Ok(_) => (),
+            Err(err) if err.code == "INVALID_INPUT" => {
+                eprintln!("ignoring corrupt login receipt {}: {}", receipt.display(), err.message);
+            }
+            Err(err) => return Err(err),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(Failure::io(e)),
     }

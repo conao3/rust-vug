@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 
-use super::{Closure, NarInfo, STORE, StorePath, fetch_entries, nar, nix_hash};
+use super::{Closure, FetchError, NarInfo, STORE, StorePath, fetch_entries_typed, nar, nix_hash};
 
 struct LockedStore {
     path: PathBuf,
@@ -123,11 +123,53 @@ pub(super) fn realize<R: Read>(
     store: &Path,
     get: impl Fn(&str) -> Result<R, String>,
 ) -> Result<(), String> {
-    let store = lock_store(store, true)?.unwrap();
+    realize_typed(closure, store, get).map_err(|error| match error {
+        FetchError::Transport(message) | FetchError::Invalid(message) => message,
+    })
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    dir.sync_all()
+}
+
+fn sync_tree(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            sync_tree(&entry.path())?;
+        }
+        return sync_dir(path);
+    }
+    if meta.is_file() {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn realize_typed<R: Read>(
+    closure: &Closure,
+    store: &Path,
+    get: impl Fn(&str) -> Result<R, String>,
+) -> Result<(), FetchError> {
+    let store = lock_store(store, true)
+        .map_err(FetchError::Transport)?
+        .unwrap();
     let owned = store.path.join(".vug-owned");
     let staging = store.path.join(".vug-staging");
     let slot = store.path.join(".vug-path");
-    let at = |error: io::Error| format!("{}: {error}", store.path.display());
+    let at = |error: io::Error| FetchError::Transport(format!("{}: {error}", store.path.display()));
     remove(&staging).map_err(at)?;
     remove(&slot).map_err(at)?;
 
@@ -135,9 +177,9 @@ pub(super) fn realize<R: Read>(
     for entry in closure.entries() {
         let path = store.path.join(entry.store_path().basename());
         match fs::symlink_metadata(&path) {
-            Ok(_) => verify(&path, entry)?,
+            Ok(_) => verify(&path, entry).map_err(FetchError::Invalid)?,
             Err(error) if error.kind() == ErrorKind::NotFound => missing.push(entry),
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Err(error) => return Err(FetchError::Transport(format!("{}: {error}", path.display()))),
         }
     }
     if missing.is_empty() {
@@ -147,7 +189,7 @@ pub(super) fn realize<R: Read>(
     directory(&owned).map_err(at)?;
     directory(&staging).map_err(at)?;
     let result = (|| {
-        let unpacked = fetch_entries(missing.iter().copied(), closure.limits, &staging, get)?;
+        let unpacked = fetch_entries_typed(missing.iter().copied(), closure.limits, &staging, get)?;
         for entry in missing {
             let name = entry.store_path().basename();
             let source = unpacked.path().join(name);
@@ -155,20 +197,27 @@ pub(super) fn realize<R: Read>(
             let marker = owned.join(name);
             fs::rename(&source, &slot).map_err(at)?;
             nar::freeze(&slot).map_err(at)?;
+            sync_tree(&slot).map_err(at)?;
             match fs::remove_file(&marker) {
                 Ok(()) => (),
                 Err(error) if error.kind() == ErrorKind::NotFound => (),
                 Err(error) => return Err(at(error)),
             }
-            File::create_new(&marker).map_err(at)?;
+            let marker_file = File::create_new(&marker).map_err(at)?;
+            marker_file.sync_all().map_err(at)?;
+            sync_dir(&owned).map_err(at)?;
             if let Err(error) = renameat_with(CWD, &slot, CWD, &dest, RenameFlags::NOREPLACE) {
                 fs::remove_file(&marker).map_err(at)?;
                 if error != rustix::io::Errno::EXIST {
-                    return Err(format!("{}: publish NAR: {error}", dest.display()));
+                    return Err(FetchError::Transport(format!(
+                        "{}: publish NAR: {error}",
+                        dest.display()
+                    )));
                 }
-                verify(&dest, entry)?;
+                verify(&dest, entry).map_err(FetchError::Invalid)?;
                 remove(&slot).map_err(at)?;
             }
+            sync_dir(&store.path).map_err(at)?;
         }
         Ok(())
     })();
@@ -203,8 +252,9 @@ pub fn collect(
             ));
         }
     };
-    let mut kept = 0;
-    let mut removed = Vec::new();
+    // Validate every ownership marker before removing any store path so an
+    // invalid marker cannot leave the store partially collected.
+    let mut validated = Vec::new();
     for marker in entries {
         let marker = marker.map_err(at)?;
         let name = marker.file_name();
@@ -215,11 +265,16 @@ pub fn collect(
                 marker.path().display()
             ));
         }
+        validated.push((path, name, marker.path()));
+    }
+    let mut kept = 0;
+    let mut removed = Vec::new();
+    for (path, name, marker_path) in validated {
         let target = store.path.join(&name);
         match fs::symlink_metadata(&target) {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if !dry_run {
-                    fs::remove_file(marker.path()).map_err(at)?;
+                    fs::remove_file(marker_path).map_err(at)?;
                 }
                 continue;
             }
@@ -232,7 +287,7 @@ pub fn collect(
         } else {
             if !dry_run {
                 fs::rename(&target, &slot).map_err(at)?;
-                fs::remove_file(marker.path()).map_err(at)?;
+                fs::remove_file(marker_path).map_err(at)?;
                 remove(&slot).map_err(at)?;
             }
             removed.push(path.as_str().to_owned());

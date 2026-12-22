@@ -6,7 +6,8 @@ use std::path::Path;
 use url::Url;
 
 use super::{
-    BASE64_STANDARD, Closure, Engine, Limits, NarInfo, Signature, StorePath, VerifyingKey, store,
+    BASE64_STANDARD, Closure, Engine, FetchError, Limits, NarInfo, Signature, StorePath,
+    VerifyingKey, store,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +141,19 @@ pub enum Error {
     Missing(String),
     Transport(String),
     Invalid(String),
+}
+
+struct CountingReader<R> {
+    inner: R,
+    count: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.set(self.count.get().saturating_add(n as u64));
+        Ok(n)
+    }
 }
 
 #[derive(Default)]
@@ -298,20 +312,28 @@ impl Cache {
                 }
                 Err(e) => return Err(e),
             };
-            let cell = std::cell::RefCell::new(Some(response));
+            let transferred = std::rc::Rc::new(std::cell::Cell::new(0u64));
+            let reader = CountingReader {
+                inner: response,
+                count: std::rc::Rc::clone(&transferred),
+            };
+            let cell = std::cell::RefCell::new(Some(reader));
             let mut object_limits = limits;
             object_limits.total_file_bytes = maximum;
             let closure = Closure {
                 entries: vec![info],
                 limits: object_limits,
             };
-            store::realize(&closure, store_path, |_| {
+            store::realize_typed(&closure, store_path, |_| {
                 cell.borrow_mut()
                     .take()
                     .ok_or_else(|| "cache response already consumed".into())
             })
-            .map_err(Error::Transport)?;
-            *budget -= expected;
+            .map_err(|error| match error {
+                FetchError::Invalid(message) => Error::Invalid(message),
+                FetchError::Transport(message) => Error::Transport(message),
+            })?;
+            *budget = budget.saturating_sub(transferred.get());
             return Ok(());
         }
         Err(transport.map_or_else(|| Error::Missing(object.path.to_string()), Error::Transport))
@@ -386,5 +408,162 @@ mod tests {
             a.join().unwrap();
             b.join().unwrap();
         }
+    }
+
+    fn serve_map(
+        routes: std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> (Url, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut reader = std::io::BufReader::new(&stream);
+                use std::io::BufRead as _;
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").trim_start_matches('/');
+                while let Ok(n) = reader.read_line(&mut String::new()) {
+                    if n <= 2 {
+                        break;
+                    }
+                }
+                if path == "__stop" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
+                match routes.get(path) {
+                    Some(body) => {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    None => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        (Url::parse(&format!("http://{address}")).unwrap(), thread)
+    }
+
+    fn make_nar_regular(contents: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for tok in [b"nix-archive-1".as_slice(), b"(", b"type", b"regular", b"contents", contents, b")"] {
+            out.extend((tok.len() as u64).to_le_bytes());
+            out.extend(tok);
+            out.resize(out.len().next_multiple_of(8), 0);
+        }
+        out
+    }
+
+    fn sign_narinfo_no_filesize(
+        key: &ed25519_dalek::SigningKey,
+        key_name: &str,
+        path: &StorePath,
+        url: &str,
+        nar: &[u8],
+    ) -> String {
+        use ed25519_dalek::Signer as _;
+        use sha2::{Digest as _, Sha256};
+        let hash = super::super::nix_hash(&Sha256::digest(nar).into());
+        let size = nar.len();
+        let fingerprint = format!("1;{path};{hash};{size};");
+        let sig = BASE64_STANDARD.encode(key.sign(fingerprint.as_bytes()).to_bytes());
+        format!(
+            "StorePath: {path}\nURL: {url}\nCompression: zstd\nNarHash: {hash}\nNarSize: {size}\nSig: {key_name}:{sig}\n"
+        )
+    }
+
+    #[test]
+    fn omitted_file_size_deducts_actual_transferred_bytes_and_hash_mismatch_is_invalid() {
+        use sha2::{Digest as _, Sha256};
+
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]);
+        let key_name = "test-1";
+        let mut routes = std::collections::BTreeMap::new();
+        let mut objects = Vec::new();
+        let mut total_compressed = 0u64;
+
+        for i in 0..5u8 {
+            let hash_part = format!("{i:0>32}");
+            let path: StorePath = format!("/nix/store/{hash_part}-item{i}").parse().unwrap();
+            let nar = make_nar_regular(&[b'a' + i; 16]);
+            let compressed = zstd::encode_all(nar.as_slice(), 1).unwrap();
+            total_compressed += compressed.len() as u64;
+            let url = format!("nar/item{i}.nar.zst");
+            let info = sign_narinfo_no_filesize(&signing, key_name, &path, &url, &nar);
+            routes.insert(path.narinfo_path(), info.into_bytes());
+            routes.insert(url, compressed);
+            objects.push(Object {
+                path,
+                references: BTreeSet::new(),
+                nar_hash: super::super::nix_hash(&Sha256::digest(&nar).into()),
+                nar_size: nar.len() as u64,
+            });
+        }
+
+        // Add one entry whose archive body is corrupted to verify Error::Invalid.
+        let bad_path: StorePath = "/nix/store/99999999999999999999999999999999-bad"
+            .parse()
+            .unwrap();
+        let bad_nar = make_nar_regular(b"expected");
+        let wrong_nar = make_nar_regular(b"corrupted");
+        let bad_compressed = zstd::encode_all(wrong_nar.as_slice(), 1).unwrap();
+        let bad_url = "nar/bad.nar.zst".to_owned();
+        let bad_info = sign_narinfo_no_filesize(&signing, key_name, &bad_path, &bad_url, &bad_nar);
+        routes.insert(bad_path.narinfo_path(), bad_info.into_bytes());
+        routes.insert(bad_url, bad_compressed);
+        let bad_object = Object {
+            path: bad_path,
+            references: BTreeSet::new(),
+            nar_hash: super::super::nix_hash(&Sha256::digest(&bad_nar).into()),
+            nar_size: bad_nar.len() as u64,
+        };
+
+        let (base, thread) = serve_map(routes);
+        let origin = Origin::new(base.clone(), vec![(key_name.into(), signing.verifying_key())], None);
+        let cache = Cache(super::super::Cache {
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(std::time::Duration::from_secs(10)))
+                .build()
+                .into(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store");
+        let limits = Limits {
+            file_bytes: 1024,
+            total_file_bytes: 1024,
+            ..Limits::default()
+        };
+        let mut budget = total_compressed + 128;
+        for object in &objects {
+            cache
+                .realize(object, std::slice::from_ref(&origin), &store_path, limits, &mut budget)
+                .unwrap();
+        }
+        assert_eq!(budget, 128);
+
+        let err = cache
+            .realize(&bad_object, std::slice::from_ref(&origin), &store_path, limits, &mut budget)
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+
+        let _ = cache.get(&origin, "__stop");
+        thread.join().unwrap();
     }
 }

@@ -546,3 +546,61 @@ fn interrupted_acquisition_is_cleaned_before_retry() {
     );
     assert!(!staging.exists());
 }
+
+#[test]
+fn store_collect_validates_all_markers_before_deleting_any_path() {
+    let responses = fixture();
+    let closure = resolve_fixture(&responses, Limits::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store");
+    store::realize(&closure, &store_path, |path| response(&responses, path)).unwrap();
+    std::fs::write(store_path.join(".vug-owned/junk"), []).unwrap();
+
+    let err = store::collect(&store_path, &BTreeSet::new(), false).unwrap_err();
+    assert!(err.contains("invalid Nix store path"), "{err}");
+    assert!(store_path.join(ROOT.rsplit('/').next().unwrap()).exists());
+    assert!(store_path.join(DEP.rsplit('/').next().unwrap()).exists());
+}
+
+#[test]
+fn decompresses_xz_level_9_nar_if_xz_is_available() {
+    use std::process::{Command, Stdio};
+    let mut payload = Vec::with_capacity(256 * 1024);
+    for i in 0..256 * 1024u32 {
+        payload.push((i.wrapping_mul(31) ^ (i >> 7)) as u8);
+    }
+    let nar = archive(&regular(&[], &payload));
+    let Ok(mut child) = Command::new("xz")
+        .args(["-9", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    child.stdin.take().unwrap().write_all(&nar).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let compressed = output.stdout;
+
+    let mut responses = Responses::new();
+    let info = narinfo(ROOT, ROOT_NAR, &[], &nar, &compressed)
+        .replace("Compression: zstd\n", "Compression: xz\n");
+    responses.insert(
+        ROOT.parse::<StorePath>().unwrap().narinfo_path(),
+        info.into_bytes(),
+    );
+    responses.insert(ROOT_NAR.into(), compressed);
+    let closure = resolve_fixture(&responses, Limits::default()).unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let staging = fetch(&closure, parent.path(), |path| response(&responses, path)).unwrap();
+    assert_eq!(
+        std::fs::read(
+            staging
+                .path()
+                .join(closure.entries()[0].store_path().basename())
+        )
+        .unwrap(),
+        payload
+    );
+}

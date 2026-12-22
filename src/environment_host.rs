@@ -102,7 +102,20 @@ pub fn command(program: &str, args: &[&str]) -> Result<String, E> {
         .output()
         .map_err(Failure::io)?;
     if !result.status.success() {
-        return Err(Failure::io(format!("{program} returned {}", result.status)));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let tail = stderr.trim();
+        let detail = if tail.is_empty() {
+            String::new()
+        } else {
+            let max_bytes = 512;
+            let start = tail.len().saturating_sub(max_bytes);
+            let slice = &tail[tail.ceil_char_boundary(start)..];
+            format!(": {slice}")
+        };
+        return Err(Failure::io(format!(
+            "{program} returned {}{detail}",
+            result.status
+        )));
     }
     String::from_utf8(result.stdout).map_err(Failure::io)
 }

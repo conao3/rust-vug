@@ -49,9 +49,9 @@ pub fn parse(bytes: &[u8]) -> Option<Elf> {
     for i in 0..phnum {
         let ph = phoff.checked_add(i.checked_mul(phentsize)?)?;
         let kind = u32_at(bytes, ph)?;
-        let offset = u64_at(bytes, ph + 8)?;
-        let vaddr = u64_at(bytes, ph + 16)?;
-        let size = u64_at(bytes, ph + 32)?;
+        let offset = u64_at(bytes, ph.checked_add(8)?)?;
+        let vaddr = u64_at(bytes, ph.checked_add(16)?)?;
+        let size = u64_at(bytes, ph.checked_add(32)?)?;
         match kind {
             1 => loads.push((vaddr, offset, size)),
             2 => dynamic = Some((offset, size)),
@@ -88,8 +88,12 @@ pub fn parse(bytes: &[u8]) -> Option<Elf> {
     let strtab = entries.iter().find(|e| e.0 == 5)?.1;
     let strtab = loads
         .iter()
-        .find(|(vaddr, _, size)| (*vaddr..vaddr + size).contains(&strtab))
-        .map(|(vaddr, offset, _)| strtab - vaddr + offset)?;
+        .find(|(vaddr, _, size)| {
+            vaddr
+                .checked_add(*size)
+                .is_some_and(|end| (*vaddr..end).contains(&strtab))
+        })
+        .and_then(|(vaddr, offset, _)| strtab.checked_sub(*vaddr)?.checked_add(*offset))?;
     let string = |value: u64| cstr(bytes, usize::try_from(strtab.checked_add(value)?).ok()?);
     for (tag, value) in entries {
         match tag {
@@ -414,23 +418,56 @@ pub fn check_fhs<'a>(
 ) -> Result<(), String> {
     let mut sonames: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     for (source, to) in fhs {
-        if !to.starts_with("usr/lib") {
+        if !(to == "usr/lib"
+            || to == "usr/lib64"
+            || to.starts_with("usr/lib/")
+            || to.starts_with("usr/lib64/"))
+        {
             continue;
         }
-        let files: Vec<PathBuf> = match store.actual(&source).map(fs::read_dir) {
-            Some(Ok(entries)) => entries
-                .flatten()
-                .map(|e| source.join(e.file_name()))
-                .collect(),
-            _ => vec![source],
+        let actual_source = store
+            .actual(&source)
+            .ok_or_else(|| format!("FHS library {} is not in the store", source.display()))?;
+        let meta = fs::metadata(&actual_source).map_err(|e| {
+            format!(
+                "cannot inspect FHS library {}: {e}",
+                source.display()
+            )
+        })?;
+        let files: Vec<PathBuf> = if meta.is_dir() {
+            let entries = fs::read_dir(&actual_source).map_err(|e| {
+                format!(
+                    "cannot read FHS library directory {}: {e}",
+                    source.display()
+                )
+            })?;
+            entries
+                .map(|entry| {
+                    entry
+                        .map(|e| source.join(e.file_name()))
+                        .map_err(|e| format!("cannot read FHS library directory {}: {e}", source.display()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![source]
         };
         for file in files {
             let Some(real) = store.resolve(&file) else {
-                continue;
+                return Err(format!(
+                    "FHS library {} does not resolve to a path in the store",
+                    file.display()
+                ));
             };
-            let Ok(bytes) = fs::read(store.actual(&real).unwrap()) else {
+            let actual = store
+                .actual(&real)
+                .ok_or_else(|| format!("FHS library {} is not in the store", real.display()))?;
+            let file_meta = fs::metadata(&actual)
+                .map_err(|e| format!("cannot inspect FHS library {}: {e}", file.display()))?;
+            if file_meta.is_dir() {
                 continue;
-            };
+            }
+            let bytes = fs::read(&actual)
+                .map_err(|e| format!("cannot read FHS library {}: {e}", file.display()))?;
             if !bytes.starts_with(ELF_MAGIC) {
                 continue;
             }
@@ -1081,5 +1118,47 @@ mod tests {
             error.contains("lib/a/libz.so.1") && error.contains("lib/b/libz.so.1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn parse_rejects_overflowing_pt_load_without_panicking() {
+        let mut bytes = vec![0u8; 64 + 2 * 56 + 32];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        bytes[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        // PT_LOAD with vaddr = u64::MAX and size = 2
+        let ph0 = 64;
+        bytes[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        bytes[ph0 + 16..ph0 + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[ph0 + 32..ph0 + 40].copy_from_slice(&2u64.to_le_bytes());
+        // PT_DYNAMIC pointing to DT_STRTAB = 0, DT_NULL
+        let dyn_off = (64 + 2 * 56) as u64;
+        let ph1 = 64 + 56;
+        bytes[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[ph1 + 8..ph1 + 16].copy_from_slice(&dyn_off.to_le_bytes());
+        bytes[ph1 + 32..ph1 + 40].copy_from_slice(&32u64.to_le_bytes());
+        let d = dyn_off as usize;
+        bytes[d..d + 8].copy_from_slice(&5u64.to_le_bytes());
+        bytes[d + 8..d + 16].copy_from_slice(&0u64.to_le_bytes());
+        assert!(parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn check_fhs_rejects_outside_store_symlink_and_ignores_usr_libexec() {
+        let (dir, store) = store();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_lib = outside.path().join("libext.so");
+        fs::write(&outside_lib, elf(Some("libext.so"), &[], &[])).unwrap();
+        let lib_dir = dir.path().join("pkg/lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_lib, lib_dir.join("libext.so")).unwrap();
+
+        let err = check_fhs(&store, [("/nix/store/pkg/lib".into(), "usr/lib")]).unwrap_err();
+        assert!(err.contains("does not resolve to a path in the store"), "{err}");
+
+        assert!(check_fhs(&store, [("/nix/store/pkg/lib".into(), "usr/libexec/foo")]).is_ok());
     }
 }
