@@ -151,6 +151,14 @@ impl Git<'_> {
         if tree_type != b"tree\n" {
             return Err("tree_oid must identify a Git tree".into());
         }
+        let head_tree = self.run(&[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{tree}}", identity.head_sha),
+        ])?;
+        if String::from_utf8_lossy(&head_tree).trim() != identity.tree_oid {
+            return Err("tree_oid does not match head_sha's tree".into());
+        }
         let diff = self.run(&[
             "diff",
             "--name-only",
@@ -482,26 +490,56 @@ impl Resolver for PublicResolver {
     }
 }
 
+/// Returns whether `addr` is a globally routable public unicast address under RFC 6890.
 fn public_address(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(ip) => !matches!(
             ip.octets(),
+            // 0.0.0.0/8 ("this network", RFC 1122), 10.0.0.0/8 (private, RFC 1918),
+            // 127.0.0.0/8 (loopback, RFC 1122), 224.0.0.0/4 (multicast, RFC 5771),
+            // 240.0.0.0/4 and 255.255.255.255 (reserved and broadcast, RFC 1112 / RFC 919).
             [0 | 10 | 127 | 224..=255, ..]
+                // 100.64.0.0/10 (shared CGNAT space, RFC 6598).
                 | [100, 64..=127, ..]
+                // 169.254.0.0/16 (link-local, RFC 3927).
                 | [169, 254, ..]
+                // 172.16.0.0/12 (private, RFC 1918).
                 | [172, 16..=31, ..]
+                // 192.0.0.0/24 (IETF protocol assignments, RFC 6890) and
+                // 192.0.2.0/24 (TEST-NET-1 documentation, RFC 5737).
                 | [192, 0, 0 | 2, _]
+                // 192.31.196.0/24 (AS112-v4, RFC 7535), 192.52.193.0/24 (AMT, RFC 7450),
+                // 192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526),
+                // 192.175.48.0/24 (Direct Delegation AS112, RFC 7534).
+                | [192, 31, 196, _]
+                | [192, 52, 193, _]
                 | [192, 88, 99, _]
+                | [192, 175, 48, _]
+                // 192.168.0.0/16 (private, RFC 1918).
                 | [192, 168, ..]
+                // 198.18.0.0/15 (benchmarking, RFC 2544).
                 | [198, 18 | 19, ..]
+                // 198.51.100.0/24 (TEST-NET-2 documentation, RFC 5737).
                 | [198, 51, 100, _]
+                // 203.0.113.0/24 (TEST-NET-3 documentation, RFC 5737).
                 | [203, 0, 113, _]
         ),
         IpAddr::V6(ip) => {
+            // Require Global Unicast 2000::/3 (RFC 4291), excluding unspecified, loopback,
+            // IPv4-mapped ::ffff:0:0/96, NAT64 64:ff9b::/96 and 64:ff9b:1::/48 (RFC 6052 / RFC 8215),
+            // discard-only 100::/64 (RFC 6666), unique-local fc00::/7 (RFC 4193),
+            // link-local fe80::/10 (RFC 4291), and multicast ff00::/8 (RFC 4291).
             matches!(ip.segments()[0], 0x2000..=0x3fff)
                 && !matches!(
                     ip.segments(),
-                    [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002 | 0x3fff, ..]
+                    // 2001::/23 (IETF protocol assignments, RFC 2928: Teredo RFC 4380,
+                    // benchmarking 2001:2::/48 RFC 5180, ORCHID/ORCHIDv2 RFC 4843 / RFC 7343)
+                    // and 2001:db8::/32 (documentation, RFC 3849).
+                    [0x2001, 0..=0x01ff | 0x0db8, ..]
+                        // 2620:4f:8000::/48 (Direct Delegation AS112, RFC 7534).
+                        | [0x2620, 0x004f, 0x8000, ..]
+                        // 2002::/16 (6to4, RFC 3056) and 3fff::/20 (documentation, RFC 9637).
+                        | [0x2002 | 0x3fff, ..]
                 )
         }
     }
@@ -1178,9 +1216,16 @@ mod tests {
             "169.254.169.254",
             "100.64.0.1",
             "10.0.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "240.0.0.1",
             "::1",
             "::ffff:127.0.0.1",
+            "64:ff9b::127.0.0.1",
             "fc00::1",
+            "fe80::1",
+            "2001:db8::1",
             "2002:7f00:1::",
         ] {
             assert!(!public_address(ip.parse().unwrap()), "{ip}");
@@ -1366,6 +1411,39 @@ mod tests {
         assert_eq!(
             statuses(&report),
             [Status::Passed, Status::Failed, Status::Incomplete]
+        );
+    }
+
+    #[test]
+    fn changes_rejects_tree_oid_from_a_different_commit() {
+        let fixture = Fixture::new(Some(UPSTREAM));
+        let base_tree = fixture.git(&["rev-parse", "HEAD^{tree}"]);
+        fixture.version(SOURCE, b"new source", false);
+        fixture.commit();
+        let head_sha = fixture.git(&["rev-parse", "HEAD"]);
+        let head_tree = fixture.git(&["rev-parse", "HEAD^{tree}"]);
+        assert_ne!(base_tree, head_tree);
+
+        let policy_str = policy().to_string();
+        let mismatched = Identity {
+            base_sha: fixture.base.clone(),
+            head_sha,
+            tree_oid: base_tree,
+            policy_digest: sha256_reader(policy_str.as_bytes()).unwrap(),
+        };
+        let input = json!({"schema_version": 1, "identity": mismatched}).to_string();
+        let error = verify_with(
+            fixture.root.path(),
+            &input,
+            &policy_str,
+            DownloadsFixture::default(),
+            None,
+        )
+        .err()
+        .expect("mismatched tree_oid");
+        assert!(
+            error.contains("tree_oid does not match head_sha's tree"),
+            "{error}"
         );
     }
 }

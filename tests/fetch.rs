@@ -186,3 +186,25 @@ fn fetch_sha512_rejects_wrong_tarball_without_publishing_it() {
     assert!(matches!(err, FetchError::HashMismatch { expected: hash, .. } if hash == expected));
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }
+
+#[test]
+fn fetch_rejects_non_hex_and_traversal_checksums_without_touching_disk_or_network() {
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("untouched-cache");
+    let server = serve(200, b"abc".to_vec());
+    for bad in [
+        "../x",
+        "../../etc/passwd",
+        "",
+        "abc",
+        &"A".repeat(64),
+        &format!("{}/x", "a".repeat(61)),
+    ] {
+        match fetch(&server.url, bad, &cache) {
+            Err(FetchError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("expected InvalidInput for {bad:?}, got {other:?}"),
+        }
+    }
+    assert!(!cache.exists());
+    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+}

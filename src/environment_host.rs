@@ -19,11 +19,13 @@ pub fn context() -> Result<(u32, Context), E> {
     if uid != unsafe { libc::geteuid() } {
         return Err(Failure::invalid("real and effective UIDs must match"));
     }
-    let mut host = [0; 256];
-    if unsafe { libc::gethostname(host.as_mut_ptr(), host.len()) } != 0 {
+    let mut host = [0; 257];
+    if unsafe { libc::gethostname(host.as_mut_ptr(), 256) } != 0 {
         return Err(Failure::io(io::Error::last_os_error()));
     }
-    let host = unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }
+    let host_bytes = host.map(|c| c as u8);
+    let host = std::ffi::CStr::from_bytes_until_nul(&host_bytes)
+        .map_err(Failure::io)?
         .to_str()
         .map_err(Failure::io)?
         .to_ascii_lowercase();

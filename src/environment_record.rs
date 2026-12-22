@@ -60,7 +60,7 @@ pub type Outputs = BTreeMap<String, BTreeMap<String, String>>;
 
 const NIX_EXPRESSION: &str = r#"
 let
-  request = builtins.fromJSON (builtins.getEnv "VUG_LOCK_REQUEST");
+  request = builtins.fromJSON (builtins.readFile (builtins.getEnv "VUG_LOCK_REQUEST_FILE"));
   base = import (builtins.fetchTarball "https://github.com/NixOS/nixpkgs/archive/${request.rev}.tar.gz") {
     inherit (request) system;
     config = {
@@ -421,7 +421,8 @@ fn registry_files(dir: &Path, rev: &str) -> Result<BTreeMap<String, String>, E> 
         .filter(|n| !n.is_empty())
     {
         let name = String::from_utf8(name.to_vec()).map_err(Failure::invalid)?;
-        let bytes = std::fs::read(dir.join(&name)).map_err(Failure::io)?;
+        let bytes = vug::starlark::read_beneath(dir, Path::new(&name), 16 * 1024 * 1024)
+            .map_err(Failure::invalid)?;
         files.insert(name, vug::starlark::sha256(&bytes));
     }
     Ok(files)
@@ -522,6 +523,18 @@ struct Evaluation {
 }
 
 /// Output paths per package and the packages whose licenses deny redistribution.
+fn write_request_file(
+    declaration: &Declaration,
+    overlay_packages: &[Value],
+) -> Result<tempfile::NamedTempFile, E> {
+    let mut file = tempfile::NamedTempFile::new().map_err(Failure::io)?;
+    let payload =
+        serde_json::to_vec(&request(declaration, overlay_packages)).map_err(Failure::io)?;
+    file.write_all(&payload).map_err(Failure::io)?;
+    file.flush().map_err(Failure::io)?;
+    Ok(file)
+}
+
 fn evaluate_outputs(
     declaration: &Declaration,
     overlay_packages: &[Value],
@@ -529,6 +542,7 @@ fn evaluate_outputs(
     if declaration.packages.is_empty() {
         return Ok(Default::default());
     }
+    let request_file = write_request_file(declaration, overlay_packages)?;
     let output = Command::new(host::nix())
         .args([
             "--extra-experimental-features",
@@ -542,10 +556,7 @@ fn evaluate_outputs(
             "--expr",
             NIX_EXPRESSION,
         ])
-        .env(
-            "VUG_LOCK_REQUEST",
-            request(declaration, overlay_packages).to_string(),
-        )
+        .env("VUG_LOCK_REQUEST_FILE", request_file.path())
         .env_remove("NIXPKGS_CONFIG")
         .env_remove("NIXPKGS_ALLOW_UNFREE")
         .env_remove("NIXPKGS_ALLOW_INSECURE")
@@ -1399,5 +1410,81 @@ let
                    "permitted_insecure": [],
                    "packages": {"glibc": {"attr": ["glibc"], "outputs": ["out"]}}})
         );
+    }
+
+    #[test]
+    fn registry_files_rejects_committed_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = overlay_registry(dir.path(), &["tool"]);
+        std::os::unix::fs::symlink(
+            "recipes/tool.nix",
+            dir.path().join("packages/to/tool/linked.nix"),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "add symlink"]);
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let rev = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+        let err = registry_files(dir.path(), &rev).unwrap_err();
+        assert_eq!(err.code, "INVALID_INPUT");
+        assert_eq!(err.exit, 254);
+    }
+
+    #[test]
+    fn request_file_supports_payloads_larger_than_linux_single_env_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let large_overlays: Vec<Value> = (0..1200)
+            .map(|i| {
+                json!({
+                    "attr": [format!("pkg_{i:04}"), "nested_attribute_name_padding"],
+                    "version": format!("1.0.{i}"),
+                    "recipe": "nix-package",
+                    "source": {"url": "https://example.org/archive.tar.gz", "sha256": "a".repeat(64)},
+                    "patches": [],
+                })
+            })
+            .collect();
+        let req_file = write_request_file(&declaration(), &large_overlays).unwrap();
+        let size = std::fs::metadata(req_file.path()).unwrap().len();
+        assert!(size > 160 * 1024, "expected >160 KiB request, got {size}");
+
+        let output = Command::new(host::nix())
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "eval",
+                "--impure",
+                "--store",
+                &format!("local?root={}", dir.path().display()),
+                "--json",
+                "--expr",
+                "builtins.length (builtins.fromJSON (builtins.readFile (builtins.getEnv \"VUG_LOCK_REQUEST_FILE\"))).overlay_packages",
+            ])
+            .env("VUG_LOCK_REQUEST_FILE", req_file.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let count: usize = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(count, 1200);
     }
 }

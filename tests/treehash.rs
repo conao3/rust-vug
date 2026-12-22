@@ -178,3 +178,15 @@ fn fifo_returns_invalid_data() {
     let err = hash_tree(dir.path()).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn excessive_directory_nesting_returns_invalid_data() {
+    let dir = tempdir().unwrap();
+    let mut current = dir.path().to_path_buf();
+    for _ in 0..135 {
+        current = current.join("d");
+        fs::create_dir(&current).unwrap();
+    }
+    let err = hash_tree(dir.path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

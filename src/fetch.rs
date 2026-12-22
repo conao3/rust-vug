@@ -78,6 +78,13 @@ fn fetch_digest<D: Digest>(
     checksum: &str,
     cache_dir: &Path,
 ) -> Result<PathBuf, FetchError> {
+    let expected_len = 2 * <D as Digest>::output_size();
+    if !crate::starlark::lowercase_hex(checksum, expected_len) {
+        return Err(FetchError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected a {expected_len}-character lowercase hex checksum"),
+        )));
+    }
     let target = cache_dir.join(checksum);
     match File::open(&target) {
         Ok(file) => {
@@ -97,35 +104,33 @@ fn fetch_digest<D: Digest>(
         return Err(FetchError::Http(format!("status {}", res.status())));
     }
 
-    let partial = cache_dir.join(format!("{checksum}.{}.partial", std::process::id()));
-    let result = (|| {
-        let mut out = File::create(&partial).map_err(FetchError::Io)?;
-        let mut reader = res.body_mut().with_config().limit(u64::MAX).reader();
-        let mut hasher = D::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => return Err(FetchError::Http(e.to_string())),
-            };
-            out.write_all(&buf[..n]).map_err(FetchError::Io)?;
-            hasher.update(&buf[..n]);
-        }
-        let actual = digest_hex(hasher);
-        if actual != checksum {
-            return Err(FetchError::HashMismatch {
-                expected: checksum.to_string(),
-                actual,
-            });
-        }
-        fs::rename(&partial, &target).map_err(FetchError::Io)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&partial);
+    let mut partial = tempfile::NamedTempFile::new_in(cache_dir).map_err(FetchError::Io)?;
+    let mut reader = res.body_mut().with_config().limit(u64::MAX).reader();
+    let mut hasher = D::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return Err(FetchError::Http(e.to_string())),
+        };
+        partial.write_all(&buf[..n]).map_err(FetchError::Io)?;
+        hasher.update(&buf[..n]);
     }
-    result?;
+    let actual = digest_hex(hasher);
+    if actual != checksum {
+        return Err(FetchError::HashMismatch {
+            expected: checksum.to_string(),
+            actual,
+        });
+    }
+    partial.as_file().sync_all().map_err(FetchError::Io)?;
+    partial
+        .persist(&target)
+        .map_err(|e| FetchError::Io(e.error))?;
+    if let Ok(dir) = File::open(cache_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(target)
 }
 

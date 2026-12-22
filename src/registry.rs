@@ -292,9 +292,24 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
     let mut packages = BTreeSet::new();
     let mut dependencies = Vec::new();
     for shard in entries(&packages_dir)? {
-        for package in entries(&shard.path())? {
+        let shard_path = shard.path();
+        let shard_entries = match entries(&shard_path) {
+            Ok(items) => items,
+            Err(e) => {
+                let rel = shard_path.strip_prefix(root).unwrap_or(&shard_path);
+                report.errors.push(format!("{}: {e}", rel.display()));
+                continue;
+            }
+        };
+        for package in shard_entries {
             let absolute = package.path();
             let package = absolute.strip_prefix(root).map_err(|e| e.to_string())?;
+            if !fs::symlink_metadata(&absolute).is_ok_and(|m| m.is_dir()) {
+                report
+                    .errors
+                    .push(format!("{}: expected package directory", package.display()));
+                continue;
+            }
             let metadata = match read_package(root, package, false) {
                 Ok((metadata, _)) => metadata,
                 Err(e) => {
@@ -311,7 +326,16 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
                 serde_json::to_value(&metadata).map_err(|e| e.to_string())?,
             );
             let version_dir = package.join("versions");
-            for file in entries(&root.join(&version_dir))? {
+            let version_entries = match entries(&root.join(&version_dir)) {
+                Ok(items) => items,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("{}: {e}", version_dir.display()));
+                    continue;
+                }
+            };
+            for file in version_entries {
                 let path = version_dir.join(file.file_name());
                 if !path.extension().is_some_and(|e| e == "star") {
                     report
@@ -544,5 +568,31 @@ mod tests {
         ] {
             assert!(source_url(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn scan_records_unexpected_entries_and_missing_versions_without_aborting_tree_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let good = write_package(root, &metadata("zeta", "nix-package"));
+        write_version(&good, &version());
+
+        // Add an unexpected file directly under `packages/`, a file under a shard,
+        // and a package directory missing its `versions/` subdirectory.
+        fs::write(root.join("packages/README.txt"), "stray\n").unwrap();
+        fs::create_dir_all(root.join("packages/ab")).unwrap();
+        fs::write(root.join("packages/ab/not-a-dir"), "stray\n").unwrap();
+        let no_versions = write_package(root, &metadata("alpha", "nix-package"));
+        fs::remove_dir_all(no_versions.join("versions")).unwrap();
+
+        let report = check_tree(root);
+        assert_eq!(report.packages, 2);
+        assert_eq!(report.versions, 1);
+        assert_eq!(report.errors.len(), 3, "{:?}", report.errors);
+        assert!(
+            report
+                .evaluated
+                .contains_key(Path::new("packages/ze/zeta/versions/1.star"))
+        );
     }
 }

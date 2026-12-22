@@ -18,17 +18,19 @@
 //! Timestamps, owners, and every mode bit other than owner-execute do not
 //! affect the hash. The name of the root itself does not affect the hash.
 
-use std::fs::{self, File};
-use std::io;
+use std::fs;
+use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+const MAX_DEPTH: usize = 128;
 
 /// Hashes the tree rooted at `root`. `root` may be a directory, a regular
 /// file, or a symbolic link.
 pub fn hash_tree(root: &Path) -> io::Result<[u8; 20]> {
     let mut hasher = blake3::Hasher::new();
-    write_entry(root, &fs::symlink_metadata(root)?, &mut hasher)?;
+    write_entry(root, &fs::symlink_metadata(root)?, &mut hasher, 0)?;
     Ok(hasher.finalize().as_bytes()[..20].try_into().unwrap())
 }
 
@@ -50,17 +52,42 @@ fn write_entry(
     path: &Path,
     metadata: &fs::Metadata,
     hasher: &mut blake3::Hasher,
+    depth: usize,
 ) -> io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory nesting exceeds limit",
+        ));
+    }
     let file_type = metadata.file_type();
     if file_type.is_file() {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let open_meta = file.metadata()?;
+        if !open_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file type changed while hashing",
+            ));
+        }
+        let len = open_meta.len();
         hasher.update(b"F");
-        hasher.update(if metadata.permissions().mode() & 0o100 != 0 {
+        hasher.update(if open_meta.permissions().mode() & 0o100 != 0 {
             b"x"
         } else {
             b"-"
         });
-        hasher.update(&metadata.len().to_le_bytes());
-        io::copy(&mut File::open(path)?, hasher)?;
+        hasher.update(&len.to_le_bytes());
+        let copied = io::copy(&mut (&file).take(len.saturating_add(1)), hasher)?;
+        if copied != len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file size changed while hashing",
+            ));
+        }
     } else if file_type.is_symlink() {
         let target = fs::read_link(path)?;
         let target = target.as_os_str().as_bytes();
@@ -68,6 +95,10 @@ fn write_entry(
         hasher.update(&(target.len() as u64).to_le_bytes());
         hasher.update(target);
     } else if file_type.is_dir() {
+        let _dir_fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)?;
         let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by(|a, b| a.file_name().as_bytes().cmp(b.file_name().as_bytes()));
         hasher.update(b"D");
@@ -77,7 +108,7 @@ fn write_entry(
             hasher.update(&(name.as_bytes().len() as u64).to_le_bytes());
             hasher.update(name.as_bytes());
             let path = entry.path();
-            write_entry(&path, &fs::symlink_metadata(&path)?, hasher)?;
+            write_entry(&path, &fs::symlink_metadata(&path)?, hasher, depth + 1)?;
         }
     } else {
         return Err(io::Error::new(
