@@ -225,7 +225,11 @@ pub fn claim(host: &Host, profile: &str, session: &Session) -> Result<bool, E> {
             Ok(previous) if !session.is_newer_than(&previous.stamp) => return Ok(false),
             Ok(_) => (),
             Err(err) if err.code == "INVALID_INPUT" => {
-                eprintln!("ignoring corrupt login receipt {}: {}", receipt.display(), err.message);
+                eprintln!(
+                    "ignoring corrupt login receipt {}: {}",
+                    receipt.display(),
+                    err.message
+                );
             }
             Err(err) => return Err(err),
         },

@@ -179,7 +179,12 @@ pub(super) fn realize_typed<R: Read>(
         match fs::symlink_metadata(&path) {
             Ok(_) => verify(&path, entry).map_err(FetchError::Invalid)?,
             Err(error) if error.kind() == ErrorKind::NotFound => missing.push(entry),
-            Err(error) => return Err(FetchError::Transport(format!("{}: {error}", path.display()))),
+            Err(error) => {
+                return Err(FetchError::Transport(format!(
+                    "{}: {error}",
+                    path.display()
+                )));
+            }
         }
     }
     if missing.is_empty() {

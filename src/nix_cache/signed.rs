@@ -427,7 +427,11 @@ mod tests {
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
                     continue;
                 }
-                let path = line.split_whitespace().nth(1).unwrap_or("").trim_start_matches('/');
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim_start_matches('/');
                 while let Ok(n) = reader.read_line(&mut String::new()) {
                     if n <= 2 {
                         break;
@@ -461,7 +465,15 @@ mod tests {
 
     fn make_nar_regular(contents: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        for tok in [b"nix-archive-1".as_slice(), b"(", b"type", b"regular", b"contents", contents, b")"] {
+        for tok in [
+            b"nix-archive-1".as_slice(),
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            contents,
+            b")",
+        ] {
             out.extend((tok.len() as u64).to_le_bytes());
             out.extend(tok);
             out.resize(out.len().next_multiple_of(8), 0);
@@ -534,7 +546,11 @@ mod tests {
         };
 
         let (base, thread) = serve_map(routes);
-        let origin = Origin::new(base.clone(), vec![(key_name.into(), signing.verifying_key())], None);
+        let origin = Origin::new(
+            base.clone(),
+            vec![(key_name.into(), signing.verifying_key())],
+            None,
+        );
         let cache = Cache(super::super::Cache {
             agent: ureq::Agent::config_builder()
                 .proxy(None)
@@ -553,15 +569,30 @@ mod tests {
         let mut budget = total_compressed + 128;
         for object in &objects {
             cache
-                .realize(object, std::slice::from_ref(&origin), &store_path, limits, &mut budget)
+                .realize(
+                    object,
+                    std::slice::from_ref(&origin),
+                    &store_path,
+                    limits,
+                    &mut budget,
+                )
                 .unwrap();
         }
         assert_eq!(budget, 128);
 
         let err = cache
-            .realize(&bad_object, std::slice::from_ref(&origin), &store_path, limits, &mut budget)
+            .realize(
+                &bad_object,
+                std::slice::from_ref(&origin),
+                &store_path,
+                limits,
+                &mut budget,
+            )
             .unwrap_err();
-        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "expected Error::Invalid, got {err:?}"
+        );
 
         let _ = cache.get(&origin, "__stop");
         thread.join().unwrap();

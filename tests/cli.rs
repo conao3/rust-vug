@@ -17,7 +17,10 @@ fn help_text_matches_current_cli_contract() {
         top_text.contains("Declarative user environments from signed Nix closures"),
         "{top_text}"
     );
-    assert!(top_text.contains("version compare-versions only"), "{top_text}");
+    assert!(
+        top_text.contains("version compare-versions only"),
+        "{top_text}"
+    );
 
     let lock = vug(&["record", "lock", "--help"]);
     assert!(lock.status.success());

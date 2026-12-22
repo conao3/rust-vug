@@ -357,7 +357,10 @@ pub fn plan(
                 .and_then(|prefix| std::fs::canonicalize(prefix).ok())
                 .is_some_and(|canon| canon == host.home)
     };
-    if !split_unit_path(&paths).iter().any(|entry| matches_managed(entry)) {
+    if !split_unit_path(&paths)
+        .iter()
+        .any(|entry| matches_managed(entry))
+    {
         return Err(Failure::invalid(
             "systemd user unit path does not include the managed directory",
         ));

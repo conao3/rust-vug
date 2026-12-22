@@ -428,12 +428,8 @@ pub fn check_fhs<'a>(
         let actual_source = store
             .actual(&source)
             .ok_or_else(|| format!("FHS library {} is not in the store", source.display()))?;
-        let meta = fs::metadata(&actual_source).map_err(|e| {
-            format!(
-                "cannot inspect FHS library {}: {e}",
-                source.display()
-            )
-        })?;
+        let meta = fs::metadata(&actual_source)
+            .map_err(|e| format!("cannot inspect FHS library {}: {e}", source.display()))?;
         let files: Vec<PathBuf> = if meta.is_dir() {
             let entries = fs::read_dir(&actual_source).map_err(|e| {
                 format!(
@@ -443,9 +439,12 @@ pub fn check_fhs<'a>(
             })?;
             entries
                 .map(|entry| {
-                    entry
-                        .map(|e| source.join(e.file_name()))
-                        .map_err(|e| format!("cannot read FHS library directory {}: {e}", source.display()))
+                    entry.map(|e| source.join(e.file_name())).map_err(|e| {
+                        format!(
+                            "cannot read FHS library directory {}: {e}",
+                            source.display()
+                        )
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()?
         } else {
@@ -1157,7 +1156,10 @@ mod tests {
         std::os::unix::fs::symlink(&outside_lib, lib_dir.join("libext.so")).unwrap();
 
         let err = check_fhs(&store, [("/nix/store/pkg/lib".into(), "usr/lib")]).unwrap_err();
-        assert!(err.contains("does not resolve to a path in the store"), "{err}");
+        assert!(
+            err.contains("does not resolve to a path in the store"),
+            "{err}"
+        );
 
         assert!(check_fhs(&store, [("/nix/store/pkg/lib".into(), "usr/libexec/foo")]).is_ok());
     }

@@ -521,17 +521,17 @@ fn fetch_entries_typed<'a, R: Read>(
                 info.store_path
             )));
         }
-        let response =
-            get(&info.url).map_err(|e| FetchError::Transport(format!("{}: {e}", info.store_path)))?;
+        let response = get(&info.url)
+            .map_err(|e| FetchError::Transport(format!("{}: {e}", info.store_path)))?;
         let (archive, transferred) = verified_nar(response, info, transfer_limit, staging.path())
             .map_err(|e| {
-                let message = format!("{}: {e}", info.store_path);
-                if e.kind() == io::ErrorKind::InvalidData {
-                    FetchError::Invalid(message)
-                } else {
-                    FetchError::Transport(message)
-                }
-            })?;
+            let message = format!("{}: {e}", info.store_path);
+            if e.kind() == io::ErrorKind::InvalidData {
+                FetchError::Invalid(message)
+            } else {
+                FetchError::Transport(message)
+            }
+        })?;
         remaining -= transferred;
         nar::unpack(
             BufReader::new(archive),
