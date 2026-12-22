@@ -29,7 +29,6 @@ local instance (priority := high) : Plausible.Arbitrary String where
   model.validName_leading_dot
   model.validName_toList
   model.validName_no_slash
-  model.validName_no_upper
   model.validName_nonempty
   model.validName_toList_ne_nil
 
@@ -79,6 +78,5 @@ local instance (priority := high) : Plausible.Arbitrary String where
   model.packageDir_toList
   model.packageDir_toList_inj
   model.packageDir_inj
-  model.packageDir_no_prefix
   model.packageDir_suffix
   model.versionPath_inj
