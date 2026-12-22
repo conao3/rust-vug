@@ -137,6 +137,8 @@ pub fn command(
     push(&[
         &"--unshare-user",
         &"--unshare-pid",
+        &"--unshare-ipc",
+        &"--new-session",
         &"--die-with-parent",
         &"--clearenv",
         &"--proc",
@@ -222,9 +224,10 @@ pub fn command(
                     .ok_or_else(|| {
                         Failure::preconditions("x11 binding requires a local DISPLAY")
                     })?;
-                let socket = PathBuf::from(format!("/tmp/.X11-unix/X{number}"));
-                check_socket(&socket, None, "X11")?;
-                push(&[&"--ro-bind", &socket, &socket]);
+                let target = PathBuf::from(format!("/tmp/.X11-unix/X{number}"));
+                let socket = check_socket(&target, None, "X11")?;
+                // Bind the canonical host socket at the X11 path DISPLAY expects inside /tmp.
+                push(&[&"--ro-bind", &socket, &target]);
                 vars.push(("DISPLAY".into(), display.clone().into()));
                 if let Some(auth) = env("XAUTHORITY").map(PathBuf::from) {
                     owned(&auth, sandbox.uid, false, "XAUTHORITY")?;
@@ -235,6 +238,11 @@ pub fn command(
             "wayland" => {
                 let runtime = runtime_dir(env)?;
                 let name = env("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+                if !valid_wayland_name(&name) {
+                    return Err(Failure::preconditions(
+                        "wayland binding requires a socket name in XDG_RUNTIME_DIR",
+                    ));
+                }
                 let socket = runtime.join(name);
                 check_socket(&socket, Some(sandbox.uid), "Wayland")?;
                 push(&[&"--ro-bind", &socket, &socket]);
@@ -358,6 +366,19 @@ pub fn command(
     let mut command = Command::new(bwrap);
     command.args(args);
     Ok(command)
+}
+
+fn valid_wayland_name(name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+    if name.as_bytes().contains(&b'/') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 fn runtime_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, E> {
@@ -638,6 +659,8 @@ mod tests {
         assert!(joined.contains(&format!("--setenv SSH_AUTH_SOCK {}", agent.display())));
         assert!(joined.contains("--clearenv") && !joined.contains("DISPLAY"));
         for flag in [
+            "--unshare-ipc",
+            "--new-session",
             "--proc /proc",
             "--dev /dev",
             "--tmpfs /dev/shm",
@@ -787,5 +810,95 @@ mod tests {
                 .unwrap_err()
                 .contains("itself a symlink")
         );
+    }
+
+    #[test]
+    fn wayland_binding_requires_a_single_socket_name_in_runtime_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let inside = runtime.join("wayland-1");
+        let outside = dir.path().join("other.sock");
+        let _inside_listener = std::os::unix::net::UnixListener::bind(&inside).unwrap();
+        let _outside_listener = std::os::unix::net::UnixListener::bind(&outside).unwrap();
+
+        let binds = vec!["wayland".to_owned()];
+        let sandbox = sandbox(dir.path(), &[], &binds);
+        for bad in [
+            outside.to_string_lossy().into_owned(),
+            "../other.sock".to_owned(),
+            "wayland-1/".to_owned(),
+            ".".to_owned(),
+            "..".to_owned(),
+            String::new(),
+        ] {
+            let env = |k: &str| match k {
+                "XDG_RUNTIME_DIR" => Some(runtime.clone().into_os_string()),
+                "WAYLAND_DISPLAY" => Some(OsString::from(&bad)),
+                _ => None,
+            };
+            let error = command_error(&sandbox, &env);
+            assert_eq!(error.code, "PRECONDITIONS_CHANGED", "{bad}");
+            assert!(
+                error
+                    .message
+                    .contains("wayland binding requires a socket name in XDG_RUNTIME_DIR"),
+                "{bad}: {}",
+                error.message
+            );
+        }
+
+        let ok_env = |k: &str| match k {
+            "XDG_RUNTIME_DIR" => Some(runtime.clone().into_os_string()),
+            "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+            _ => None,
+        };
+        let cmd = command(Path::new("bwrap"), &sandbox, &ok_env).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        let joined = args.join(" ");
+        assert!(joined.contains(&format!("--ro-bind {0} {0}", inside.display())));
+    }
+
+    #[test]
+    fn x11_binding_passes_canonical_socket_path() {
+        struct LinkGuard(PathBuf);
+        impl Drop for LinkGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        fs::create_dir_all("/tmp/.X11-unix").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let real_socket = dir.path().join("real-x11.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real_socket).unwrap();
+        let canonical = real_socket.canonicalize().unwrap();
+
+        let base = 45000 + (std::process::id() % 10000);
+        let (number, link_guard) = (0..1000)
+            .find_map(|offset| {
+                let n = base + offset;
+                let link = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
+                match std::os::unix::fs::symlink(&canonical, &link) {
+                    Ok(()) => Some((n, LinkGuard(link))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("cannot create X11 test symlink: {e}"),
+                }
+            })
+            .expect("free X11 test display");
+
+        let binds = vec!["x11".to_owned()];
+        let sandbox = sandbox(dir.path(), &[], &binds);
+        let display = format!(":{number}");
+        let env = |k: &str| (k == "DISPLAY").then(|| OsString::from(&display));
+        let cmd = command(Path::new("bwrap"), &sandbox, &env).unwrap();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args.windows(3).position(|w| {
+            w[0] == "--ro-bind" && Path::new(&w[1]) == canonical && Path::new(&w[2]) == link_guard.0
+        });
+        assert!(pos.is_some(), "expected canonical X11 bind in {args:?}");
     }
 }
