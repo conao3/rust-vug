@@ -76,6 +76,8 @@ jobs:
           read -ra files <<< "$VERSION_FILES"
           git commit -m "chore: release $PACKAGE $VERSION" -- "${files[@]}"
           git show HEAD
+      - name: Run checks
+        run: nix develop --command make check
       - name: Verify crate
         run: nix develop --command cargo publish --locked --dry-run
       - name: Build the release archive
