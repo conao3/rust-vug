@@ -58,6 +58,7 @@ includes its own `vug-bwrap`. Keep it next to `vug` when unpacking the archive.
 | [NixOS observation and switching](docs/system.md) | Preview and switch to built NixOS candidates |
 | [Merge checks](docs/merge-checks.md) | Merge scope, check results and merge decisions |
 | [Caches and roots](docs/cache.md) | Nix signatures, cache policy and garbage collection |
+| [Distributed build benchmark](bench/dist-build/README.md) | Benchmark notes and harness for distributed builds |
 
 ## Records
 

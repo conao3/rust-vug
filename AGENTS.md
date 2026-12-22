@@ -1,5 +1,9 @@
 # vug
 
+> Project status: `vug` is no longer under active development as a Home
+> Manager and exception-package replacement. This repository remains public
+> as a reference; see `README.md` for details.
+
 `vug` manages declarative user environments from signed Nix closures.
 See `docs/home.md` for the environment lifecycle and `docs/record.md` for the
 Starlark package registry.
@@ -57,6 +61,23 @@ Starlark package registry.
     `packageDir_toList`, `versionPath_toList`, `packageDir_suffix`,
     `prefix_slash_mem`, `suffix_append_cases`, `prefixLen`, and `decide`d
     ground-truth facts (`validName_hello`, `shard_single`, …) for the audit.
+- Lean definitions (`merge`, `src/merge.rs`):
+  - `ChangeClass`, `Change`: change classification types.
+  - `inPackages`, `approvalNeeded`, `classify`: diff classification rules.
+  - `CheckStatus`, `Decision`, `decideMerge`: merge decision rules.
+  - `originMatches`: origin host, port, and path prefix matching.
+- Lean theorems (`merge`, `src/merge.rs`):
+  - `classify_record_iff`, `classify_nonrecord`, `classify_append_swap`,
+    `classify_packages_path`, `classify_plain_repository`.
+  - `decideMerge_auto_iff`, `decideMerge_reject_iff`,
+    `decideMerge_incomplete_iff`, `decideMerge_append_swap`.
+  - `originMatches_iff`, `originMatches_append`.
+- Key Rust modules: `src/main.rs` (CLI), `src/environment*.rs` (user
+  environments, ABI, FHS sandbox, operations, units, login, host, lock,
+  record locking), `src/nix_cache*.rs` (NAR verification and owned store),
+  `src/provenance.rs`, `src/registry.rs`, `src/evaluate.rs`, `src/merge.rs`,
+  `src/observe_os.rs`. `bench/dist-build/` holds the distributed build
+  benchmark notes and harness.
 - `record check-tree --root DIR` uses `src/registry.rs` to evaluate and
   validate registry records, optionally returning their normalized data.
 
@@ -92,7 +113,8 @@ Starlark package registry.
   (`nix build .#release`) to the GitHub Release. The archive holds the static
   `vug` and `vug-bwrap` (`pkgsStatic.bubblewrap`); the static `vug` is built
   with `VUG_BUNDLED_BWRAP` and runs every sandbox with the `vug-bwrap` next to
-  its executable.
+  its executable. If a later job fails after the tag is pushed, rerun the
+  failed job in that workflow run instead of dispatching a new release.
 - Exit codes: 0 success, 252 usage errors, 254 errors in the input being
   processed (for example an unreadable `file://` path or an invalid record),
   255 anything else. `help` works at every command level (`vug help`,

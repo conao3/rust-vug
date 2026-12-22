@@ -38,16 +38,16 @@ Planning and applying check that the declaration matches the local host.
 | Command | Effect |
 |---|---|
 | `vug home verify [--file FILE] [--lock LOCK]` | Verify the declaration, its signed lock, and local inputs without planning or applying. |
-| `vug home plan > plan.json` | Observe owned files and affected units and save a read-only Home plan. |
-| `vug plan [--os-candidate STORE_PATH] > plan.json` | Produce a read-only Home plan with an observation of any [OS change](system.md). |
-| `vug switch [--file FILE] [--lock LOCK] [--os-candidate STORE_PATH] [--allow-protected UNIT] [--dry-run]` | Plan Home, switch to a changed NixOS candidate if supplied, then apply Home and report both outcomes. |
+| `vug home plan [--file FILE] [--lock LOCK] [--allow-protected UNIT] > plan.json` | Observe owned files and affected units and save a read-only Home plan. |
+| `vug plan [--file FILE] [--lock LOCK] [--allow-protected UNIT] [--os-candidate STORE_PATH] > plan.json` | Produce a read-only Home plan with an observation of any [OS change](system.md). |
+| `vug switch [--file FILE] [--lock LOCK] [--allow-protected UNIT] [--os-candidate STORE_PATH] [--dry-run]` | Plan Home, switch to a changed NixOS candidate if supplied, then apply Home and report both outcomes. |
 | `vug home apply --plan plan.json [--wait]` | Recheck under the operation lock, acquire and pin the closure, then apply. |
 | `vug home status --operation UUID` | Inspect the operation, outcome and recovery status. |
 | `vug home status --profile demo` | Inspect the active generation, pending operations, and deferred units. |
-| `vug home rollback --generation 1 > rollback.json` | Plan a return to a retained generation. Apply this plan separately. |
+| `vug home rollback [--file FILE] [--lock LOCK] [--allow-protected UNIT] --generation 1 > rollback.json` | Plan a return to a retained generation. Apply this plan separately. |
 | `vug home recover --operation UUID [--wait]` | Retry guarded restoration after an interrupted or uncertain operation. |
-| `vug home dev -- PROGRAM ARGS` | Run with the active generation on PATH and lease it. |
-| `vug home run --command NAME -- ARGS` | Run a named command from the active declaration. |
+| `vug home dev [--file FILE] -- PROGRAM ARGS` | Run with the active generation on PATH and lease it. |
+| `vug home run [--file FILE] --command NAME -- ARGS` | Run a named command from the active declaration. |
 
 `home verify` checks that the declaration targets the local host, the lock
 matches that declaration, and the signature and closure metadata satisfy

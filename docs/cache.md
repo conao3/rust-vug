@@ -34,8 +34,9 @@ when running commands. Missing on all origins is reported as
 as missing (255).
 
 `vug store doctor --file vug.star` inspects the declared environment.
-`vug store gc --profile demo` reports candidates without deleting them;
-add `--apply` to remove unreferenced private objects and old generations.
+`vug store gc --profile demo [--keep N]` (default `2`, minimum `1`) reports
+candidates without deleting them; add `--apply` to remove unreferenced private
+objects and old generations.
 Current, retained, deferred-unit and leased generations keep their roots.
 
 ## Planned local builds
