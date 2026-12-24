@@ -6,6 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// The largest response body `fetch`, `fetch_sha512`, `get` and `get_reader`
+/// accept, in bytes (4 GiB).
+pub const BODY_LIMIT: u64 = 4 << 30;
+
 #[derive(Debug)]
 pub enum FetchError {
     /// The request failed or the status was not 200. Holds a message.
@@ -63,20 +67,21 @@ fn digest_hex<D: Digest>(hasher: D) -> String {
 ///   `FetchError::HashMismatch` is returned with both hex values.
 /// - A status other than 200 or a transport error is `FetchError::Http`, and
 ///   no partial download is left in `cache_dir`.
-/// - There is no limit on the body size (ureq limits bodies by default;
-///   remove the limit).
+/// - A body larger than `BODY_LIMIT` is `FetchError::Http`.
 pub fn fetch(url: &str, sha256: &str, cache_dir: &Path) -> Result<PathBuf, FetchError> {
-    fetch_digest::<Sha256>(url, sha256, cache_dir)
+    fetch_digest::<Sha256>(url, sha256, cache_dir, BODY_LIMIT)
 }
 
+/// `fetch` with a SHA-512 checksum of 128 lowercase hex characters.
 pub fn fetch_sha512(url: &str, checksum: &str, cache_dir: &Path) -> Result<PathBuf, FetchError> {
-    fetch_digest::<Sha512>(url, checksum, cache_dir)
+    fetch_digest::<Sha512>(url, checksum, cache_dir, BODY_LIMIT)
 }
 
 fn fetch_digest<D: Digest>(
     url: &str,
     checksum: &str,
     cache_dir: &Path,
+    limit: u64,
 ) -> Result<PathBuf, FetchError> {
     let expected_len = 2 * <D as Digest>::output_size();
     if !crate::starlark::lowercase_hex(checksum, expected_len) {
@@ -105,7 +110,7 @@ fn fetch_digest<D: Digest>(
     }
 
     let mut partial = tempfile::NamedTempFile::new_in(cache_dir).map_err(FetchError::Io)?;
-    let mut reader = res.body_mut().with_config().limit(u64::MAX).reader();
+    let mut reader = res.body_mut().with_config().limit(limit).reader();
     let mut hasher = D::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -134,7 +139,8 @@ fn fetch_digest<D: Digest>(
     Ok(target)
 }
 
-/// The body of a GET to `url`, or `None` when the status is 401 or 404.
+/// The body of a GET to `url`, or `None` when the status is 401 or 404. A body
+/// larger than `BODY_LIMIT` is an error.
 pub fn get(url: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(mut reader) = get_reader(url)? else {
         return Ok(None);
@@ -144,7 +150,8 @@ pub fn get(url: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(body))
 }
 
-/// Opens a GET response body without buffering it, or returns None on 401 or 404.
+/// Opens a GET response body without buffering it, or returns None on 401 or
+/// 404. Reading past `BODY_LIMIT` is an error.
 pub fn get_reader(url: &str) -> Result<Option<impl Read>, String> {
     let res = match ureq::get(url).call() {
         Ok(res) => res,
@@ -157,6 +164,39 @@ pub fn get_reader(url: &str) -> Result<Option<impl Read>, String> {
         status => return Err(format!("status {status}")),
     }
     Ok(Some(
-        res.into_body().into_with_config().limit(u64::MAX).reader(),
+        res.into_body()
+            .into_with_config()
+            .limit(BODY_LIMIT)
+            .reader(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn a_body_is_accepted_up_to_the_limit() {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for (limit, accepted) in [(3, true), (2, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/abc", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).unwrap();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc");
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let result = fetch_digest::<Sha256>(&url, ABC, dir.path(), limit);
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                usize::from(accepted)
+            );
+        }
+    }
 }

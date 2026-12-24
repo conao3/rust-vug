@@ -16,13 +16,13 @@ use vug::nix_cache::signed::{self, Error};
 use vug::starlark::digest;
 
 use crate::declaration::Declaration;
-use crate::environment::{self as env, E, Failure};
-use crate::environment_cli::Output;
-use crate::environment_host as host;
-use crate::environment_lock::{
+use crate::environment::cli::Output;
+use crate::environment::host;
+use crate::environment::lock::{
     Attribute, ClosureEntry, Eval, FhsMapping, FhsProfile, Lock, Tool, Trust, open_owned,
     store_path,
 };
+use crate::environment::{self as env, E, Failure, tools};
 use crate::registry::OverlayRecord;
 
 #[derive(Args)]
@@ -153,8 +153,8 @@ pub fn lock_command(args: &LockArgs) -> Output {
     if let Some(name) = &args.user {
         ctx.user = name.clone();
     }
-    let file = env::absolute(&args.file)?;
-    let lock_path = env::absolute(
+    let file = env::checked::absolute(&args.file)?;
+    let lock_path = env::checked::absolute(
         &args
             .lock
             .clone()
@@ -163,7 +163,7 @@ pub fn lock_command(args: &LockArgs) -> Output {
     let (declaration, _) = env::evaluate(&file, &ctx)?;
     declaration.check_target(&ctx).map_err(Failure::invalid)?;
     let trust_path = match &args.trust {
-        Some(path) => env::absolute(path)?,
+        Some(path) => env::checked::absolute(path)?,
         None => {
             let home = host::xdg("HOME", Path::new("/"), "")?;
             host::xdg("XDG_CONFIG_HOME", &home, ".config")?.join("vug/trust.toml")
@@ -231,7 +231,7 @@ pub fn lock_command(args: &LockArgs) -> Output {
     realise(&lock, &trust, &declaration.profile.id)?;
     check_abi(
         &lock,
-        &crate::environment_abi::Store {
+        &crate::environment::abi::Store {
             root: PathBuf::from("/nix/store"),
         },
     )?;
@@ -249,7 +249,7 @@ pub fn lock_command(args: &LockArgs) -> Output {
 }
 
 fn signing_key(path: &Path, uid: u32) -> Result<(String, SigningKey), E> {
-    let path = env::absolute(path)?;
+    let path = env::checked::absolute(path)?;
     let mut text = String::new();
     std::io::Read::read_to_string(
         &mut open_owned(&path, uid, 0o077, 4096).map_err(Failure::invalid)?,
@@ -283,7 +283,7 @@ fn parse_runtime(values: &[String]) -> Result<BTreeMap<String, Tool>, E> {
         })?;
         let (executable, drv_path) = match exec_and_drv.split_once('=') {
             Some((exec, drv)) => {
-                crate::environment_lock::derivation_path(drv).map_err(Failure::invalid)?;
+                crate::environment::lock::derivation_path(drv).map_err(Failure::invalid)?;
                 (exec, Some(drv.to_owned()))
             }
             None => (exec_and_drv, None),
@@ -317,7 +317,7 @@ fn overlay_packages_with(
             .split_once('=')
             .ok_or_else(|| Failure::invalid("--registry must be ID=DIR"))?;
         if dirs
-            .insert(id.to_owned(), env::absolute(Path::new(dir))?)
+            .insert(id.to_owned(), env::checked::absolute(Path::new(dir))?)
             .is_some()
         {
             return Err(Failure::invalid(format!("duplicate registry {id}")));
@@ -438,7 +438,7 @@ fn realise(lock: &Lock, trust: &Trust, profile: &str) -> Result<(), E> {
     if missing.is_empty() {
         return Ok(());
     }
-    let status = Command::new(format!("{}-store", host::nix()))
+    let status = Command::new(tools::nix_store()?)
         .args([
             "--option", "max-jobs", "0", "--option", "builders", "", "--option", "fallback",
             "false",
@@ -462,7 +462,7 @@ fn realise(lock: &Lock, trust: &Trust, profile: &str) -> Result<(), E> {
     Ok(())
 }
 
-fn check_abi(lock: &Lock, store: &crate::environment_abi::Store) -> Result<(), E> {
+fn check_abi(lock: &Lock, store: &crate::environment::abi::Store) -> Result<(), E> {
     let abi_error = |e| Failure::invalid(format!("ABI check failed: {e}"));
     for attribute in lock.attributes.values() {
         let outputs = attribute
@@ -475,14 +475,14 @@ fn check_abi(lock: &Lock, store: &crate::environment_abi::Store) -> Result<(), E
             .iter()
             .map(|p| Path::new(&attribute.outputs[&p.output].store_path).join(&p.path))
             .collect::<Vec<_>>();
-        crate::environment_abi::check_package(store, &outputs, &plugins).map_err(abi_error)?;
+        crate::environment::abi::check_package(store, &outputs, &plugins).map_err(abi_error)?;
     }
     let fhs = lock
         .fhs_profiles
         .values()
         .flat_map(|p| p.runtime_x86_64.iter())
         .map(|m| (Path::new(&m.store_path).join(&m.from), m.to.as_str()));
-    crate::environment_abi::check_fhs(store, fhs).map_err(abi_error)
+    crate::environment::abi::check_fhs(store, fhs).map_err(abi_error)
 }
 
 pub fn request(declaration: &Declaration, overlay_packages: &[Value]) -> Value {
@@ -543,7 +543,7 @@ fn evaluate_outputs(
         return Ok(Default::default());
     }
     let request_file = write_request_file(declaration, overlay_packages)?;
-    let output = Command::new(host::nix())
+    let output = Command::new(tools::nix()?)
         .args([
             "--extra-experimental-features",
             "nix-command",
@@ -583,7 +583,7 @@ fn evaluate_outputs(
             result.denied.insert(id.clone());
         }
         if let Some(drv_path) = package.drv_path {
-            crate::environment_lock::derivation_path(&drv_path).map_err(Failure::invalid)?;
+            crate::environment::lock::derivation_path(&drv_path).map_err(Failure::invalid)?;
             result.derivations.insert(id.clone(), drv_path);
         }
         result.outputs.insert(id, package.outputs);
@@ -626,7 +626,7 @@ fn generate(
             }
             locked.insert(
                 output.clone(),
-                crate::environment_lock::Output {
+                crate::environment::lock::Output {
                     store_path: path.clone(),
                 },
             );
@@ -781,18 +781,20 @@ fn resolve(
     fetch: &impl Fn(usize, &StorePath) -> Result<Option<String>, Error>,
 ) -> Result<(String, signed::Signed), E> {
     let mut transport = None;
+    let mut invalid = None;
     for (index, (url, keys)) in origins.iter().enumerate() {
         match fetch(index, path) {
-            Ok(Some(text)) => {
-                let described = signed::describe(&text, path, keys).map_err(Failure::invalid)?;
-                return Ok((url.clone(), described));
-            }
-            Ok(None) => (),
+            Ok(Some(text)) => match signed::describe(&text, path, keys) {
+                Ok(described) => return Ok((url.clone(), described)),
+                Err(message) => invalid = Some(message),
+            },
+            Ok(None) | Err(Error::Missing(_)) => (),
             Err(Error::Transport(message)) => transport = Some(message),
-            Err(Error::Missing(message) | Error::Invalid(message)) => {
-                return Err(Failure::invalid(message));
-            }
+            Err(Error::Invalid(message)) => invalid = Some(message),
         }
+    }
+    if let Some(message) = invalid {
+        return Err(Failure::invalid(message));
     }
     Err(transport.map_or_else(
         || Failure::missing(path.to_string()),
@@ -1337,7 +1339,7 @@ let
     fn evaluate_fixture(fixture: &str, store: &str) -> Value {
         let (_, evaluator) = NIX_EXPRESSION.split_once("  lib = base.lib;").unwrap();
         let expr = format!("{fixture}  lib = base.lib;{evaluator}");
-        let output = Command::new(host::nix())
+        let output = Command::new(tools::nix().unwrap())
             .args([
                 "--extra-experimental-features",
                 "nix-command",
@@ -1385,14 +1387,14 @@ let
         }
         let (_, mut lock) = run(&key(), None).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::environment_abi::Store {
+        let store = crate::environment::abi::Store {
             root: dir.path().to_owned(),
         };
         assert!(check_abi(&lock, &store).is_ok());
         let attribute = lock.attributes.get_mut("glibc").unwrap();
         attribute.outputs.insert(
             "lib".into(),
-            crate::environment_lock::Output {
+            crate::environment::lock::Output {
                 store_path: B.into(),
             },
         );
@@ -1464,7 +1466,7 @@ let
         let size = std::fs::metadata(req_file.path()).unwrap().len();
         assert!(size > 160 * 1024, "expected >160 KiB request, got {size}");
 
-        let output = Command::new(host::nix())
+        let output = Command::new(tools::nix().unwrap())
             .args([
                 "--extra-experimental-features",
                 "nix-command",

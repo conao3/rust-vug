@@ -109,7 +109,7 @@ case "$name" in
 esac
 printf '%s\n' "$*" >> "$root/systemctl.log"
 case " $* " in
-  *UnitPath*) printf '%s\n' "$HOME/.config/systemd/user"; exit 0 ;;
+  *UnitPath*) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"; exit 0 ;;
   *daemon-reload*) exit 0 ;;
   *--job-mode=fail*)
     case "$(cat "$root/job-mode" 2>/dev/null):$name" in
@@ -139,7 +139,7 @@ case " $* " in
     fi
     exit 0 ;;
 esac
-link="$HOME/.config/systemd/user/$name"
+link="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$name"
 if [ -L "$link" ]; then
   printf 'LoadState=loaded\nFragmentPath=%s\nNames=%s\nCanReload=yes\n' "$link" "$name"
 else
@@ -610,14 +610,6 @@ fn home_verify_checks_signed_inputs_without_state_or_store() {
     for field in ["declaration_digest", "lock_digest"] {
         assert_eq!(report[field].as_str().unwrap().len(), 64);
     }
-    for (format, state) in [
-        ("text", "state: \"verified\""),
-        ("table", "state\t\"verified\""),
-    ] {
-        let output = f.cmd(&[&args[..], &["--output", format]].concat());
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains(state));
-    }
     assert!(!f.path("state").exists());
     assert!(!f.path("store").exists());
     assert!(!f.path("home/demo").exists());
@@ -754,8 +746,178 @@ fn edited_generation_content_invalidates_a_saved_plan() {
     let (output, status) = f.perform(&plan, 2);
     assert_eq!(output.status.code(), Some(254), "{:?}", output);
     assert_eq!(status["state"], "aborted");
-    assert_eq!(status["code"], "PRECONDITIONS_CHANGED");
+    assert_eq!(status["code"], "OWNERSHIP_CONFLICT");
     assert_eq!(status["active_generation"], 1);
+}
+
+#[test]
+fn an_edited_generation_file_conflicts_only_with_changes_to_that_file() {
+    let f = Fixture::new();
+    fs::write(f.path("other.txt"), "other 1\n").unwrap();
+    let path = f.path("vug.star");
+    let both = fs::read_to_string(&path).unwrap().replace(
+        "\"source\": \"demo.txt\"}",
+        "\"source\": \"demo.txt\"}, \"other\": {\"owner\": \"vug\", \"source\": \"other.txt\"}",
+    );
+    fs::write(&path, &both).unwrap();
+    f.write_lock("https://fixture.invalid");
+    assert!(f.perform(&f.plan(), 1).0.status.success());
+
+    let edit = |text: &str| {
+        let generated = fs::read_link(f.path("home/demo")).unwrap();
+        fs::set_permissions(&generated, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(generated, text).unwrap();
+    };
+    edit("edited\n");
+
+    // The edit is reported, and does not stop the state from being read.
+    let status = f.cmd(&["home", "status", "--profile", "fixture"]);
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["edited_files"], json!(["demo"]));
+
+    fs::write(f.path("other.txt"), "other 2\n").unwrap();
+    let refused = f.cmd(&["home", "plan"]);
+    assert_eq!(refused.status.code(), Some(254), "{refused:?}");
+    let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(error["code"], "OWNERSHIP_CONFLICT");
+    assert!(error.to_string().contains("demo"), "{error}");
+
+    // Declaring the edited content adopts it.
+    fs::write(f.path("demo.txt"), "edited\n").unwrap();
+    let (output, _) = f.perform(&f.plan(), 2);
+    assert!(output.status.success(), "{output:?}");
+    let read = |name: &str| fs::read_to_string(f.path("home").join(name)).unwrap();
+    assert_eq!(
+        (read("demo"), read("other")),
+        ("edited\n".into(), "other 2\n".into())
+    );
+
+    // A generation whose file was edited is not a rollback target.
+    let rollback = f.cmd(&["home", "rollback", "--generation", "1"]);
+    assert_eq!(rollback.status.code(), Some(254), "{rollback:?}");
+    let error: Value = serde_json::from_slice(&rollback.stdout).unwrap();
+    assert_eq!(error["code"], "OWNERSHIP_CONFLICT");
+
+    // Removing the link gives the edit up.
+    edit("edited again\n");
+    assert_eq!(f.cmd(&["home", "plan"]).status.code(), Some(254));
+    fs::remove_file(f.path("home/demo")).unwrap();
+    let (output, _) = f.perform(&f.plan(), 3);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(read("demo"), "edited\n");
+}
+
+#[test]
+fn environment_commands_report_json_only() {
+    let f = Fixture::new();
+    fs::remove_dir_all(f.path("store")).unwrap();
+    for command in [
+        &["plan"][..],
+        &["switch"],
+        &["home", "plan"],
+        &["home", "apply"],
+        &["home", "verify"],
+        &["home", "status", "--profile", "fixture"],
+        &["home", "rollback", "--generation", "1"],
+        &["store", "doctor"],
+        &["store", "gc", "--profile", "fixture"],
+        &["record", "lock"],
+    ] {
+        for format in ["text", "table"] {
+            let output = f.cmd(&[command, &["--output", format]].concat());
+            assert_eq!(output.status.code(), Some(252), "{command:?} {output:?}");
+            assert!(output.stdout.is_empty(), "{command:?} {output:?}");
+        }
+    }
+    assert!(!f.path("state").exists());
+    assert!(!f.path("store").exists());
+
+    // A failure is JSON on stdout and a message on stderr.
+    let output = f.cmd(&["home", "plan", "--file", "missing.star"]);
+    assert_eq!(output.status.code(), Some(254), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["code"], "INVALID_INPUT");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing.star"));
+}
+
+#[test]
+fn units_are_managed_below_the_configuration_directory() {
+    let f = Fixture::with_unit();
+    let config = f.path("config");
+    fs::rename(f.path("home/.config"), &config).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = f.command(args);
+        command.env("XDG_CONFIG_HOME", &config).output().unwrap()
+    };
+    let plan = run(&["home", "plan"]);
+    assert_eq!(plan.status.code(), Some(0), "{plan:?}");
+    let id = "00000000-0000-4000-8000-000000000001";
+    let dir = f.path("state/vug/operations").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    for path in ["state/vug", "state/vug/operations"] {
+        fs::set_permissions(f.path(path), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("plan.json"), &plan.stdout).unwrap();
+    let output = run(&["__home-worker", "apply", id]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        fs::symlink_metadata(config.join("systemd/user/vug-demo.service"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(!f.path("home/.config").exists());
+}
+
+#[test]
+fn a_rolled_back_apply_removes_the_directories_it_created() {
+    let f = Fixture::with_unit();
+    let path = f.path("vug.star");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replace("{\"demo\": {\"owner\"", "{\".new/a/demo\": {\"owner\""),
+    )
+    .unwrap();
+    f.write_lock("https://fixture.invalid");
+    let plan = f.plan();
+    fs::write(f.path("job-mode"), "fail").unwrap();
+    let (output, status) = f.perform(&plan, 1);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(status["state"], "rolled_back", "{status}");
+    assert!(!f.path("home/.new").exists());
+    assert!(f.path("home/.config/systemd/user").exists());
+}
+
+#[test]
+fn gc_prunes_finished_operations_beyond_the_retained_ones() {
+    let f = Fixture::new();
+    for n in 1..=4 {
+        fs::write(f.path("demo.txt"), format!("version {n}\n")).unwrap();
+        assert!(f.perform(&f.plan(), n).0.status.success());
+    }
+    let ids = || {
+        let mut ids: Vec<String> = fs::read_dir(f.path("state/vug/operations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("00000000-"))
+            .collect();
+        ids.sort();
+        ids
+    };
+    let gc = |apply: &[&str]| -> Value {
+        let args = ["store", "gc", "--profile", "fixture", "--keep", "2"];
+        let output = f.cmd(&[&args[..], apply].concat());
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012x}");
+    let expected = json!([id(1), id(2)]);
+    assert_eq!(gc(&[])["removed_operations"], expected);
+    assert_eq!(ids().len(), 4);
+    assert_eq!(gc(&["--apply"])["removed_operations"], expected);
+    assert_eq!(ids(), [id(3), id(4)]);
 }
 
 #[test]
@@ -1173,7 +1335,7 @@ fn timers_signal_reload_and_desktop_entry_follow_the_active_generation() {
         .replace("\"reload_executable\": \"bin/reload\"", "\"reload_signal\": \"USR1\"")
         .replace("    }\n", r#"
         "timers": {"vug-demo.timer": {"owner": "vug", "unit": "vug-demo.service", "on_calendar": "daily"}},
-        "desktop_entries": {"org.example.Demo": {"owner": "vug", "name": "Demo program", "package": "demo",
+        "desktop_entries": {"org.example.Demo": {"owner": "vug", "name": " Demo program", "package": "demo",
             "executable": "hello", "args": ["$literal", "100%", "two words"], "categories": ["Utility"]}},
     }
 "#);
@@ -1190,7 +1352,8 @@ fn timers_signal_reload_and_desktop_entry_follow_the_active_generation() {
     assert!(output.status.success(), "{output:?}");
     let service = fs::read_to_string(f.path("home/.config/systemd/user/vug-demo.service")).unwrap();
     assert!(service.contains(&format!(
-        "ExecReload=\"/nix/store/{OBJECT}/bin/vug\" internal signal --signal USR1 --pid $MAINPID"
+        "ExecReload=\"/nix/store/{OBJECT}/bin/vug\" \"internal\" \"signal\" \"--signal\" \"USR1\" \
+         \"--unit\" \"vug-demo.service\" \"--pid\" \"${{MAINPID}}\"\n"
     )));
     assert!(!service.contains("ExecReload=:"));
     let timers = f.path("home/.config/systemd/user");
@@ -1209,6 +1372,7 @@ fn timers_signal_reload_and_desktop_entry_follow_the_active_generation() {
     )));
     assert!(content.contains(r#""\\$literal" "100%%" "two words""#));
     assert!(content.contains("Categories=Utility;"));
+    assert!(content.contains("\nName=\\sDemo program\n"), "{content}");
     assert_eq!(
         fs::metadata(desktop_path).unwrap().permissions().mode() & 0o777,
         0o644
@@ -1322,14 +1486,20 @@ fn internal_signal_delivers_usr1_and_refuses_process_groups() {
     assert_eq!(ready.trim(), "ready");
     let invalid = f.cmd(&["internal", "signal", "--signal", "USR1", "--pid", "0"]);
     assert_eq!(invalid.status.code(), Some(252));
-    let output = f.cmd(&[
+    let pid = target.id().to_string();
+    let foreign = f.cmd(&[
         "internal",
         "signal",
         "--signal",
         "USR1",
+        "--unit",
+        "vug-demo.service",
         "--pid",
-        &target.id().to_string(),
+        &pid,
     ]);
+    assert_eq!(foreign.status.code(), Some(254), "{foreign:?}");
+    assert!(target.try_wait().unwrap().is_none());
+    let output = f.cmd(&["internal", "signal", "--signal", "USR1", "--pid", &pid]);
     if !output.status.success() {
         target.kill().unwrap();
     }

@@ -14,7 +14,7 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::Url;
 
-use crate::merge::{CheckResult, Identity, Status, is_hex, model};
+use crate::merge::{CheckResult, Identity, Status, is_hex, matches_origin};
 use crate::naming;
 use vug::fetch::sha256_reader;
 
@@ -369,25 +369,6 @@ fn package_archive_origins(upstream: &Upstream) -> Result<Vec<Url>, String> {
             Ok(url)
         })
         .collect()
-}
-
-fn matches_origin(origin: &Url, url: &Url) -> bool {
-    let matches_path = |path| {
-        model::origin_matches(
-            origin.host_str().expect("HTTPS host"),
-            origin.port_or_known_default().expect("HTTPS port").into(),
-            path,
-            url.host_str().expect("HTTPS host"),
-            url.port_or_known_default().expect("HTTPS port").into(),
-            url.path(),
-        )
-    };
-    if origin.path().ends_with('/') {
-        matches_path(origin.path())
-    } else {
-        (origin.host() == url.host() && origin.port() == url.port() && origin.path() == url.path())
-            || matches_path(&format!("{}/", origin.path()))
-    }
 }
 
 fn safe_segment(segment: &str) -> bool {

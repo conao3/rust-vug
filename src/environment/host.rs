@@ -11,8 +11,8 @@ use vug::nix_cache::{
 use vug::starlark::Context;
 
 use crate::declaration::{Backend, Profile};
-use crate::environment::{E, Failure};
-use crate::environment_lock::{Lock, Trust};
+use crate::environment::lock::{Lock, Trust};
+use crate::environment::{E, Failure, tools};
 
 pub fn context() -> Result<(u32, Context), E> {
     let uid = unsafe { libc::getuid() };
@@ -80,7 +80,7 @@ pub fn utc() -> String {
 
 pub fn require_linger(user: &str) -> Result<(), E> {
     let status = command(
-        "loginctl",
+        &tools::loginctl()?,
         &["show-user", "--property=Linger", "--value", "--", user],
     )?;
     if status.trim() != "yes" {
@@ -92,10 +92,10 @@ pub fn require_linger(user: &str) -> Result<(), E> {
 pub fn systemctl(args: &[&str]) -> Result<String, E> {
     let mut all = vec!["--user", "--no-pager"];
     all.extend_from_slice(args);
-    command("systemctl", &all)
+    command(&tools::systemctl()?, &all)
 }
 
-pub fn command(program: &str, args: &[&str]) -> Result<String, E> {
+pub fn command(program: &Path, args: &[&str]) -> Result<String, E> {
     let result = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
@@ -113,67 +113,12 @@ pub fn command(program: &str, args: &[&str]) -> Result<String, E> {
             format!(": {slice}")
         };
         return Err(Failure::io(format!(
-            "{program} returned {}{detail}",
+            "{} returned {}{detail}",
+            program.display(),
             result.status
         )));
     }
     String::from_utf8(result.stdout).map_err(Failure::io)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-        return false;
-    }
-    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
-}
-
-fn resolve_bwrap_in_path(path: Option<&std::ffi::OsStr>) -> Result<PathBuf, E> {
-    for dir in path.into_iter().flat_map(std::env::split_paths) {
-        if !dir.is_absolute() {
-            continue;
-        }
-        let candidate = dir.join("bwrap");
-        if is_executable_file(&candidate) {
-            return Ok(candidate);
-        }
-    }
-    Err(Failure::io("bwrap not found on PATH"))
-}
-
-pub fn bwrap() -> Result<PathBuf, E> {
-    if let Some(path) = option_env!("VUG_BWRAP") {
-        return Ok(PathBuf::from(path));
-    }
-    if option_env!("VUG_BUNDLED_BWRAP").is_none() {
-        static BWRAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        if let Some(path) = BWRAP.get() {
-            return Ok(path.clone());
-        }
-        let resolved = resolve_bwrap_in_path(std::env::var_os("PATH").as_deref())?;
-        let _ = BWRAP.set(resolved.clone());
-        return Ok(resolved);
-    }
-    let path = std::env::current_exe()
-        .map_err(Failure::io)?
-        .with_file_name("vug-bwrap");
-    if !path.is_file() {
-        return Err(Failure::io(
-            "the release archive's vug-bwrap must be next to vug",
-        ));
-    }
-    Ok(path)
-}
-
-pub fn nix() -> &'static str {
-    option_env!("VUG_NIX").unwrap_or("nix")
 }
 
 pub fn systemd_launch(
@@ -182,7 +127,7 @@ pub fn systemd_launch(
     worker_args: &[&str],
     environment: &[(&str, &Path)],
 ) -> Result<(), E> {
-    let mut request = Command::new("systemd-run");
+    let mut request = Command::new(tools::systemd_run()?);
     request.args([
         "--user",
         "--quiet",
@@ -215,7 +160,7 @@ pub struct UnitState {
 
 impl UnitState {
     pub fn fetch(name: &str) -> Result<Self, E> {
-        let result = Command::new("systemctl").env("LC_ALL", "C").args(["--user", "--no-pager", "show", "--all",
+        let result = Command::new(tools::systemctl()?).env("LC_ALL", "C").args(["--user", "--no-pager", "show", "--all",
             "--property=Id,Names,LoadState,UnitFileState,FragmentPath,SourcePath,DropInPaths,NeedDaemonReload,ActiveState,InvocationID,CanReload,Job,PartOf,ConsistsOf,BindsTo,BoundBy,Requires,RequiredBy,Wants,WantedBy,Conflicts,ConflictedBy,Triggers,TriggeredBy,PropagatesReloadTo,PropagatesStopTo",
             "--", name]).output().map_err(Failure::io)?;
         let fields = String::from_utf8(result.stdout)
@@ -290,7 +235,7 @@ fn classify(
 }
 
 pub fn plan_acquisition(
-    host: &crate::environment::Host,
+    host: &super::Host,
     profile: &Profile,
     lock: &Lock,
     trust: &Trust,
@@ -329,8 +274,8 @@ pub fn plan_acquisition(
 }
 
 pub fn pin_objects(
-    host: &crate::environment::Host,
-    checked: &crate::environment::Checked,
+    host: &super::Host,
+    checked: &super::Checked,
     acquisition: &BTreeMap<String, Acquisition>,
     roots: &Path,
     avoided_local_builds: &mut Vec<String>,
@@ -389,7 +334,7 @@ pub fn pin_objects(
         let path = object.path.as_str();
         let pin = roots.join(i.to_string());
         if !daemon {
-            if !object.local(store).map_err(Failure::invalid)? {
+            if !matches!(object.local(store), Ok(true)) {
                 cache
                     .realize(
                         object,
@@ -458,6 +403,42 @@ pub fn pin_objects(
     Ok(())
 }
 
+/// Refetches the private-store objects that are absent or no longer match the
+/// signed lock, replacing only paths vug owns.
+pub fn repair_objects(
+    host: &super::Host,
+    profile: &Profile,
+    lock: &Lock,
+    trust: &Trust,
+    objects: &[Object],
+) -> Result<(), E> {
+    let cache = Cache::default();
+    let limits = trust.limits();
+    let mut budget = limits.total_file_bytes;
+    for object in objects {
+        let Err(damage) = object.local(&host.store).and_then(|present| {
+            present
+                .then_some(())
+                .ok_or_else(|| format!("{}: not in the private store", object.path))
+        }) else {
+            continue;
+        };
+        host.check_store()?;
+        let hint = &lock.closure[object.path.as_str()].substituter_hint;
+        let origins = trust
+            .origins(hint, &profile.id, profile.store_backend, host.uid)
+            .map_err(Failure::invalid)?;
+        eprintln!("{damage}; fetching it again");
+        cache
+            .realize(object, &origins, &host.store, limits, &mut budget)
+            .map_err(|error| {
+                let error = cache_error(error);
+                Failure::preconditions(format!("{damage}; refetch failed: {}", error.message))
+            })?;
+    }
+    Ok(())
+}
+
 /// Returns whether substitution avoided a planned build.
 fn acquire_missing(
     plan: &Acquisition,
@@ -500,7 +481,7 @@ fn verify_pin(object: &Object, pin: &str) -> Result<(), E> {
 }
 
 fn daemon_realise(path: &str, urls: &str, pin: Option<&str>, build: bool) -> Result<bool, E> {
-    let mut command = Command::new(option_env!("VUG_NIX_STORE").unwrap_or("nix-store"));
+    let mut command = Command::new(tools::nix_store()?);
     command.args([
         "--store",
         "daemon",
@@ -531,7 +512,7 @@ fn daemon_realise(path: &str, urls: &str, pin: Option<&str>, build: bool) -> Res
 }
 
 pub fn realise_derivation(path: &str, urls: &str, root: &Path) -> Result<(), E> {
-    crate::environment_lock::derivation_path(path).map_err(Failure::invalid)?;
+    crate::environment::lock::derivation_path(path).map_err(Failure::invalid)?;
     let root = root
         .to_str()
         .ok_or_else(|| Failure::invalid("non-UTF-8 build root path"))?;
@@ -563,12 +544,12 @@ pub fn daemon_deriver(path: &str) -> Option<String> {
     daemon_path_info(path)
         .ok()
         .and_then(|info| info.deriver)
-        .filter(|drv| crate::environment_lock::derivation_path(drv).is_ok())
+        .filter(|drv| crate::environment::lock::derivation_path(drv).is_ok())
 }
 
 pub fn daemon_path_info(path: &str) -> Result<PathInfo, E> {
     let info = command(
-        nix(),
+        &tools::nix()?,
         &[
             "--extra-experimental-features",
             "nix-command",
@@ -710,56 +691,5 @@ mod tests {
         .unwrap();
         assert!(!avoided);
         assert_eq!(built, [DRV]);
-    }
-
-    #[test]
-    fn bwrap_resolves_to_an_absolute_executable_and_ignores_generation_bin_shadowing() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let non_exec = dir.path().join("non-exec");
-        let exec_dir = dir.path().join("real-bin");
-        let gen_bin = dir.path().join("gen-bin");
-        for d in [&non_exec, &exec_dir, &gen_bin] {
-            fs::create_dir_all(d).unwrap();
-        }
-        fs::write(non_exec.join("bwrap"), "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(non_exec.join("bwrap"), fs::Permissions::from_mode(0o644)).unwrap();
-
-        let real_bwrap = exec_dir.join("bwrap");
-        fs::write(&real_bwrap, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&real_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert!(resolve_bwrap_in_path(None).is_err());
-        assert!(resolve_bwrap_in_path(Some(std::ffi::OsStr::new("relative/bin"))).is_err());
-        let search = std::env::join_paths([
-            PathBuf::from("relative/bin"),
-            non_exec.clone(),
-            exec_dir.clone(),
-        ])
-        .unwrap();
-        let resolved = resolve_bwrap_in_path(Some(&search)).unwrap();
-        assert!(resolved.is_absolute());
-        assert_eq!(resolved, real_bwrap);
-
-        let sentinel = dir.path().join("hijacked");
-        let fake_bwrap = gen_bin.join("bwrap");
-        fs::write(
-            &fake_bwrap,
-            format!("#!/bin/sh\ntouch \"{}\"\nexit 99\n", sentinel.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let host_bwrap = bwrap().unwrap();
-        assert!(host_bwrap.is_absolute(), "{host_bwrap:?}");
-        let child_path = std::env::join_paths([gen_bin, exec_dir]).unwrap();
-        let status = Command::new(&host_bwrap)
-            .arg("--version")
-            .env("PATH", child_path)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(!sentinel.exists());
     }
 }

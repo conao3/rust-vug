@@ -1,3 +1,4 @@
+use crate::environment::tools;
 use crate::{input_failure, version};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,8 +17,6 @@ type Units = BTreeMap<String, BTreeMap<String, Value>>;
 
 const STORE: &str = "/nix/store";
 const CURRENT: &str = "/run/current-system";
-const NIX_STORE: &str = "/run/current-system/sw/bin/nix-store";
-const SYSTEMCTL: &str = "/run/current-system/sw/bin/systemctl";
 const ALLOWLIST: &str = "/etc/vug-observe-os.allow";
 const SCOPES: [&str; 2] = ["system", "user"];
 const UNIT_TYPES: [&str; 11] = [
@@ -74,14 +73,7 @@ pub(crate) fn switch_system(from: &str, to: &str) -> Result<i32, Failure> {
     let candidate = to.parse::<StorePath>().map_err(input_failure)?;
     let switch = checked_switch(Path::new(candidate.as_str()), store)?;
     let nix_env = Path::new(from).join("sw/bin/nix-env");
-    let sudo = if Path::new("/run/wrappers/bin/sudo")
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-    {
-        "/run/wrappers/bin/sudo"
-    } else {
-        "sudo"
-    };
+    let sudo = tools::sudo().map_err(|error| (error.exit, error.message))?;
     for (program, args) in [
         (
             nix_env.as_path(),
@@ -89,7 +81,7 @@ pub(crate) fn switch_system(from: &str, to: &str) -> Result<i32, Failure> {
         ),
         (switch.as_path(), &["switch"][..]),
     ] {
-        let result = Command::new(sudo)
+        let result = Command::new(&sudo)
             .arg("--")
             .arg(program)
             .args(args)
@@ -102,7 +94,7 @@ pub(crate) fn switch_system(from: &str, to: &str) -> Result<i32, Failure> {
             let _ = io::stderr().write_all(&result.stdout);
         }
         if !result.status.success() {
-            return Ok(crate::environment_host::unix_exit(result.status));
+            return Ok(crate::environment::host::unix_exit(result.status));
         }
     }
     Ok(0)
@@ -174,7 +166,7 @@ fn validate_toplevel(path: &Path, store: &Path) -> Result<(), Failure> {
 }
 
 fn closure(path: &StorePath) -> Result<BTreeSet<StorePath>, Failure> {
-    let output = Command::new(NIX_STORE)
+    let output = Command::new(tools::SYSTEM_NIX_STORE)
         .env_clear()
         .args([
             "--store",
@@ -418,7 +410,7 @@ fn observe_manager(scope: &str, changed: &BTreeSet<&str>) -> Option<Value> {
     } else {
         unsafe { libc::geteuid() }
     };
-    let output = Command::new(SYSTEMCTL)
+    let output = Command::new(tools::SYSTEM_SYSTEMCTL)
         .env_clear()
         .args([
             if scope == "system" {

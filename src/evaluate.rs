@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 
 use vug::starlark::{self, Context, Evaluation};
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn declaration(path: &Path, context: &Context) -> Result<Evaluation, String> {
     invoke(|c| {
         c.arg("declaration")
@@ -68,6 +69,11 @@ fn apply_limits() -> io::Result<()> {
             rlim_max: value,
         };
         if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            // macOS can refuse an address-space limit below what the system
+            // libraries already map; the CPU limit still applies.
+            if cfg!(target_os = "macos") && resource == libc::RLIMIT_AS {
+                continue;
+            }
             return Err(io::Error::last_os_error());
         }
     }

@@ -31,12 +31,24 @@ missing objects by substitution. `vug-owned` keeps installed objects under
 NARs, and gives the profile access to them at their logical Nix store paths
 when running commands. Missing on all origins is reported as
 `CACHE_MISSING` (254); an origin that could not be queried does not count
-as missing (255).
+as missing (255). An origin that serves corrupt or invalid data is skipped for
+the next permitted one, and its error (254) is reported when no origin serves
+the object intact.
+
+An object in the private store that vug installed and that no longer matches
+its locked NAR hash is fetched again from the permitted origins and replaced
+atomically, both when a closure is acquired and before `vug home run` or
+`vug home dev` starts a program. A mismatching object without vug's ownership
+marker is an error and stays as it is.
 
 `vug store doctor --file vug.star` inspects the declared environment.
 `vug store gc --profile demo [--keep N]` (default `2`, minimum `1`) reports
 candidates without deleting them; add `--apply` to remove unreferenced private
-objects and old generations.
+objects, old generations and old operation records. `--keep` also sets how many
+finished operations of the profile stay under `operations/`. Operations that
+are running, need recovery, or made the current generation active always stay.
+The report lists them as `removed_generations`, `removed_operations` and
+`removed_paths`.
 Current, retained, deferred-unit and leased generations keep their roots.
 
 ## Planned local builds

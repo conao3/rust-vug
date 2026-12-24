@@ -11,11 +11,62 @@ use serde_json::{Value, json};
 use vug::declaration::Backend;
 use vug::starlark::lowercase_hex;
 
-use crate::environment::{self as env, Checked, E, Failure, Host, Manifest, Plan};
-use crate::environment_files::{self as files, Leaf};
-use crate::environment_host::{self as host, UnitState};
-use crate::environment_login::{self, Session, Stamp};
-use crate::environment_units as units;
+use crate::environment::files::{self, Leaf};
+use crate::environment::host::{self, UnitState};
+use crate::environment::login::{self, Session, Stamp};
+use crate::environment::plan::PlanKind;
+use crate::environment::units::{self, UnitAction};
+use crate::environment::{self as env, Checked, E, Failure, Host, LinkRoot, Manifest, Plan};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Accepted,
+    Running,
+    Succeeded,
+    Aborted,
+    RolledBack,
+    NeedsRecovery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Accepted,
+    Preflight,
+    Fetching,
+    Prepared,
+    Rechecking,
+    Switching,
+    UnitActions,
+    Recovering,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EventKind {
+    Intent,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Pending,
+    Deferred,
+    Done,
+    Failed,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    None,
+    Recover,
+    Replan,
+}
 
 #[derive(Deserialize, Serialize)]
 struct Status {
@@ -23,8 +74,8 @@ struct Status {
     operation_id: String,
     plan_id: String,
     profile: String,
-    state: String,
-    phase: String,
+    state: State,
+    phase: Phase,
     code: Option<String>,
     result_exit_code: Option<i32>,
     from_generation: Option<u64>,
@@ -54,27 +105,34 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Deserialize, Serialize)]
 struct UnitResult {
     name: String,
-    action: String,
-    result: String,
+    action: UnitAction,
+    result: Outcome,
 }
 
 impl Status {
     fn terminal(&self) -> bool {
-        !matches!(self.state.as_str(), "accepted" | "running")
+        !matches!(self.state, State::Accepted | State::Running)
+    }
+    /// Finished without anything left to recover.
+    fn settled(&self) -> bool {
+        self.terminal() && self.state != State::NeedsRecovery
     }
     fn interrupted(&mut self) {
-        self.finish("needs_recovery", Some(&Failure::io("worker interrupted")));
+        self.finish(
+            State::NeedsRecovery,
+            Some(&Failure::io("worker interrupted")),
+        );
     }
-    fn finish(&mut self, state: &str, error: Option<&E>) {
-        self.state = state.to_owned();
-        self.phase = "finished".into();
+    fn finish(&mut self, state: State, error: Option<&E>) {
+        self.state = state;
+        self.phase = Phase::Finished;
         self.code = error.map(|e| e.code.to_owned());
         self.result_exit_code = Some(error.map_or(0, |e| e.exit));
         self.detail = error.map_or(Value::Null, |e| e.detail.clone());
         let action = match state {
-            "needs_recovery" => "recover",
-            "aborted" | "rolled_back" => "replan",
-            _ => "none",
+            State::NeedsRecovery => Recovery::Recover,
+            State::Aborted | State::RolledBack => Recovery::Replan,
+            _ => Recovery::None,
         };
         self.recovery = json!({"action": action, "operation_id": self.operation_id});
     }
@@ -84,8 +142,8 @@ impl Status {
 struct Event {
     seq: u64,
     at: String,
-    phase: String,
-    event: String,
+    phase: Phase,
+    event: EventKind,
     target: String,
     code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,10 +167,6 @@ fn same_activity(state: &UnitState, active: &str, invocation: &str) -> bool {
     matches!(state.get("Job"), "" | "0")
         && state.get("ActiveState") == active
         && state.get("InvocationID") == invocation
-}
-
-fn unit_job(action: &str) -> bool {
-    matches!(action, "reload" | "restart" | "start" | "stop")
 }
 
 struct Operation {
@@ -196,8 +250,8 @@ impl Operation {
                     operation_id: id.into(),
                     plan_id: plan.plan_id.clone(),
                     profile: plan.id().to_owned(),
-                    state: "accepted".into(),
-                    phase: "accepted".into(),
+                    state: State::Accepted,
+                    phase: Phase::Accepted,
                     code: None,
                     result_exit_code: None,
                     from_generation: plan.fixed.from_generation,
@@ -210,15 +264,12 @@ impl Operation {
                         .iter()
                         .map(|u| UnitResult {
                             name: u.name.clone(),
-                            action: u.action.clone(),
-                            result: if u.action == "deferred" {
-                                "deferred"
-                            } else if u.action == "none" {
-                                "done"
-                            } else {
-                                "pending"
-                            }
-                            .into(),
+                            action: u.action,
+                            result: match u.action {
+                                UnitAction::Deferred => Outcome::Deferred,
+                                UnitAction::None => Outcome::Done,
+                                _ => Outcome::Pending,
+                            },
                         })
                         .collect(),
                     avoided_local_builds: vec![],
@@ -251,17 +302,17 @@ impl Operation {
     fn snapshot(&self) -> Result<(), E> {
         env::save_json(&self.dir.join("status.json"), &self.status)
     }
-    fn phase(&mut self, state: &str, phase: &str) -> Result<(), E> {
-        self.status.state = state.into();
-        self.status.phase = phase.into();
+    fn phase(&mut self, state: State, phase: Phase) -> Result<(), E> {
+        self.status.state = state;
+        self.status.phase = phase;
         self.snapshot()
     }
-    fn event(&mut self, event: &str, target: &str, code: Option<&str>) -> Result<(), E> {
+    fn event(&mut self, event: EventKind, target: &str, code: Option<&str>) -> Result<(), E> {
         self.write_event(event, target, code, None)
     }
     fn write_event(
         &mut self,
-        event: &str,
+        event: EventKind,
         target: &str,
         code: Option<&str>,
         unit: Option<JobState>,
@@ -270,8 +321,8 @@ impl Operation {
         let line = Event {
             seq: self.seq,
             at: host::utc(),
-            phase: self.status.phase.clone(),
-            event: event.into(),
+            phase: self.status.phase,
+            event,
             target: target.into(),
             code: code.map(str::to_owned),
             unit,
@@ -292,11 +343,11 @@ impl Operation {
             .map_err(Failure::io)
     }
     fn action(&mut self, target: &str, f: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        self.event("intent", target, None)?;
+        self.event(EventKind::Intent, target, None)?;
         match f() {
-            Ok(()) => self.event("done", target, None),
+            Ok(()) => self.event(EventKind::Done, target, None),
             Err(error) => {
-                self.event("error", target, Some(error.code))?;
+                self.event(EventKind::Error, target, Some(error.code))?;
                 Err(error)
             }
         }
@@ -308,15 +359,15 @@ impl Operation {
         protected: &BTreeSet<String>,
     ) -> Result<(), E> {
         let target = format!("job:{}", plan.name);
-        self.event("intent", &target, None)?;
+        self.event(EventKind::Intent, &target, None)?;
         if let Err(error) = units::run_job(host, plan, protected) {
-            self.event("error", &target, Some(error.code))?;
+            self.event(EventKind::Error, &target, Some(error.code))?;
             return Err(error);
         }
         let state = UnitState::fetch(&plan.name)?;
         let active = state.active()?;
         if !matches!(state.get("Job"), "" | "0")
-            || (active && (plan.action == "stop" || state.get("InvocationID").is_empty()))
+            || (active && (plan.action == UnitAction::Stop || state.get("InvocationID").is_empty()))
         {
             return Err(Failure::io("unit job outcome could not be confirmed"));
         }
@@ -325,7 +376,7 @@ impl Operation {
             active: state.get("ActiveState").into(),
             invocation: state.get("InvocationID").into(),
         };
-        self.write_event("done", &target, None, Some(observed))
+        self.write_event(EventKind::Done, &target, None, Some(observed))
     }
 }
 
@@ -334,7 +385,7 @@ fn read_events(dir: &Path) -> Result<Vec<Event>, E> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let data = crate::environment_lock::read_file(&path, 32 * 1024 * 1024).map_err(Failure::io)?;
+    let data = crate::environment::lock::read_file(&path, 32 * 1024 * 1024).map_err(Failure::io)?;
     parse_events(&data)
 }
 
@@ -372,7 +423,7 @@ fn read_status(host: &Host, dir: &Path) -> Result<Status, E> {
     let mut status: Status = env::read_json(&dir.join("status.json"))?;
     if !status.terminal() {
         let unit = if status.login_invocation.is_some() {
-            environment_login::watcher_name(&status.profile)
+            login::watcher_name(&status.profile)
         } else {
             format!("vug-apply-{}.service", status.operation_id)
         };
@@ -435,21 +486,25 @@ pub fn status(host: &Host, operation: Option<&str>, profile: Option<&str>) -> Re
     }
     let id = profile.ok_or_else(|| Failure::invalid("profile or operation is required"))?;
     let current = host.current(id)?;
-    let deferred = current
-        .map(|n| env::manifest(host, id, n).map(|m| m.deferred_units))
-        .transpose()?
-        .unwrap_or_default();
+    let (deferred, edited) = match current {
+        Some(n) => {
+            let manifest = env::manifest(host, id, n)?;
+            (
+                manifest.deferred_units,
+                manifest.edited.into_keys().collect(),
+            )
+        }
+        None => Default::default(),
+    };
+    let edited: Vec<String> = edited;
     let operations: Vec<_> = workers(host)?
         .into_iter()
         .map(|(_, s)| s)
         .filter(|s| s.profile == id)
         .collect();
-    let pending: Vec<_> = operations
-        .iter()
-        .filter(|s| !s.terminal() || s.state == "needs_recovery")
-        .collect();
+    let pending: Vec<_> = operations.iter().filter(|s| !s.settled()).collect();
     Ok(
-        json!({"schema_version":1, "profile":id, "active_generation":current, "latest":operations.last(), "pending":pending, "deferred_units":deferred}),
+        json!({"schema_version":1, "profile":id, "active_generation":current, "latest":operations.last(), "pending":pending, "deferred_units":deferred, "edited_files":edited}),
     )
 }
 
@@ -459,7 +514,7 @@ fn from_dir(host: &Host, id: &str, recover: bool, wait: bool) -> Result<(Value, 
     let dir = opdir(host, id)?;
     let previous_attempt = if recover {
         let status = read_status(host, &dir)?;
-        if status.state != "needs_recovery" {
+        if status.state != State::NeedsRecovery {
             return Err(Failure::invalid("operation does not require recovery"));
         }
         Some(status.recovery_attempt)
@@ -529,7 +584,7 @@ fn fixed_worker(host: &Host) -> Result<PathBuf, E> {
         .is_some_and(|object| {
             object
                 .to_str()
-                .is_some_and(|p| crate::environment_lock::store_path(p).is_ok())
+                .is_some_and(|p| crate::environment::lock::store_path(p).is_ok())
         });
     let metadata = fs::metadata(&path).map_err(Failure::io)?;
     if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
@@ -586,7 +641,7 @@ pub fn apply_plan(
             let _guard = host.exclusive()?;
             let mut op = Operation::load(host, &id, false)?;
             if !op.dir.join("status.json").exists() {
-                op.status.finish("aborted", Some(&error));
+                op.status.finish(State::Aborted, Some(&error));
                 op.snapshot()?;
                 Ok((
                     serde_json::to_value(op.status).map_err(Failure::io)?,
@@ -608,24 +663,32 @@ fn save_plan(host: &Host, plan: &Plan) -> Result<String, E> {
     Ok(id)
 }
 
-pub fn login(host: &Host, profile: &str, session: &Session) -> Result<(), E> {
+/// Applies the units deferred to `session` and returns the exit code of that
+/// operation, or 0 when nothing waits for this login. An error means the login
+/// was not claimed; once claimed, a failure is reported only by the exit code.
+pub fn login(host: &Host, profile: &str, session: &Session) -> Result<i32, E> {
     let _guard = host.exclusive()?;
     let Some(n) = host.current(profile)? else {
-        return Ok(());
+        return Ok(0);
     };
     let Some(pending) = env::manifest(host, profile, n)?.pending_login else {
-        return Ok(());
+        return Ok(0);
     };
-    if !pending.accepts(session) || !environment_login::claim(host, profile, session)? {
-        return Ok(());
+    if !pending.accepts(session) || !login::claim(host, profile, session)? {
+        return Ok(0);
     }
-    let plan = env::login_plan(host, &pending, session)?;
-    if plan.id() != profile {
-        return Err(Failure::preconditions("deferred profile changed"));
-    }
-    let id = save_plan(host, &plan)?;
-    run(host, &mut Operation::load(host, &id, false)?)?;
-    Ok(())
+    let apply = || {
+        let plan = env::login_plan(host, &pending, session)?;
+        if plan.id() != profile {
+            return Err(Failure::preconditions("deferred profile changed"));
+        }
+        let id = save_plan(host, &plan)?;
+        run(host, &mut Operation::load(host, &id, false)?)
+    };
+    Ok(apply().unwrap_or_else(|error: E| {
+        eprintln!("deferred login application: {}", error.message);
+        error.exit
+    }))
 }
 
 pub fn recover(host: &Host, id: &str, wait: bool) -> Result<(Value, i32), E> {
@@ -636,7 +699,7 @@ pub fn worker(host: &Host, id: &str, recover: bool) -> Result<i32, E> {
     let _guard = host.exclusive()?;
     let mut op = Operation::load(host, id, recover)?;
     if recover {
-        if op.status.terminal() && op.status.state != "needs_recovery" {
+        if op.status.settled() {
             return Err(Failure::invalid("operation does not require recovery"));
         }
         op.status.recovery_attempt = op
@@ -646,7 +709,7 @@ pub fn worker(host: &Host, id: &str, recover: bool) -> Result<i32, E> {
             .ok_or_else(|| Failure::invalid("recovery attempt counter exhausted"))?;
         op.status.boot_id = boot_id()?;
         op.status.login_invocation = None;
-        op.phase("running", "recovering")?;
+        op.phase(State::Running, Phase::Recovering)?;
         let error = Failure::io("recovering an interrupted operation");
         return finish(host, &mut op, Err(error), true);
     }
@@ -656,7 +719,7 @@ pub fn worker(host: &Host, id: &str, recover: bool) -> Result<i32, E> {
 fn run(host: &Host, op: &mut Operation) -> Result<i32, E> {
     op.snapshot()?;
     let result = perform(host, op);
-    let switched = matches!(op.status.phase.as_str(), "switching" | "unit_actions");
+    let switched = matches!(op.status.phase, Phase::Switching | Phase::UnitActions);
     finish(host, op, result, switched)
 }
 
@@ -667,26 +730,26 @@ fn finish(
     switched: bool,
 ) -> Result<i32, E> {
     match result {
-        Ok(()) => op.status.finish("succeeded", None),
+        Ok(()) => op.status.finish(State::Succeeded, None),
         Err(error) => {
             eprintln!("{}", error.message);
             if switched {
-                op.phase("running", "recovering")?;
+                op.phase(State::Running, Phase::Recovering)?;
                 let failed = if error.exit == crate::version::other_status() {
                     error
                 } else {
                     Failure::io(&error.message)
                 };
                 match restore(host, op) {
-                    Ok(()) => op.status.finish("rolled_back", Some(&failed)),
+                    Ok(()) => op.status.finish(State::RolledBack, Some(&failed)),
                     Err(recovery) => {
                         eprintln!("{}", recovery.message);
-                        op.status.finish("needs_recovery", Some(&recovery));
+                        op.status.finish(State::NeedsRecovery, Some(&recovery));
                     }
                 }
             } else {
                 cleanup_unswitched_generation(host, op);
-                op.status.finish("aborted", Some(&error));
+                op.status.finish(State::Aborted, Some(&error));
             }
         }
     }
@@ -700,9 +763,9 @@ fn cleanup_unswitched_generation(host: &Host, op: &Operation) {
         return;
     }
     let reserved_here = read_events(&op.dir).is_ok_and(|events| {
-        events
-            .iter()
-            .any(|e| e.target == "generation" && e.event == "done" && e.phase != "recovering")
+        events.iter().any(|e| {
+            e.target == "generation" && e.event == EventKind::Done && e.phase != Phase::Recovering
+        })
     });
     if !reserved_here {
         return;
@@ -753,10 +816,10 @@ fn sync_tree(path: &Path) -> Result<(), E> {
 }
 
 fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
-    op.phase("running", "preflight")?;
+    op.phase(State::Running, Phase::Preflight)?;
     if workers(host)?
         .iter()
-        .any(|(_, p)| p.operation_id != op.status.operation_id && p.state == "needs_recovery")
+        .any(|(_, p)| p.operation_id != op.status.operation_id && p.state == State::NeedsRecovery)
     {
         return Err(Failure::invalid("another operation requires recovery"));
     }
@@ -769,8 +832,8 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
         generation = env::reserve(host, &plan)?;
         Ok(())
     })?;
-    op.phase("running", "fetching")?;
-    if plan.kind == "apply" {
+    op.phase(State::Running, Phase::Fetching)?;
+    if plan.kind == PlanKind::Apply {
         let mut avoided = vec![];
         let acquired = op.action("closure", || {
             if checked.declaration.profile.store_backend == Backend::VugOwned {
@@ -791,19 +854,22 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
         })?;
     }
     verify_roots(host, plan.id(), plan.fixed.to_generation, &target)?;
-    env::manifest(host, plan.id(), plan.fixed.to_generation)?;
+    let written = env::manifest(host, plan.id(), plan.fixed.to_generation)?;
+    if let Some(name) = written.edited.keys().next() {
+        return Err(Failure::edited(name, &written.files[name]));
+    }
     op.action("credentials-preflight", || {
-        crate::environment_credentials::preflight(
+        crate::environment::credentials::preflight(
             host,
             &checked.trust,
             &target,
             plan.fixed.to_generation,
         )
     })?;
-    op.phase("running", "prepared")?;
-    op.phase("running", "rechecking")?;
-    op.plan.reload(host, plan.kind == "apply")?;
-    if plan.kind == "apply"
+    op.phase(State::Running, Phase::Prepared)?;
+    op.phase(State::Running, Phase::Rechecking)?;
+    op.plan.reload(host, plan.kind == PlanKind::Apply)?;
+    if plan.kind == PlanKind::Apply
         && let Some(pending) = &mut target.pending_login
     {
         pending.enqueued = Some(Stamp::now()?);
@@ -814,7 +880,7 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
             )
         })?;
     }
-    op.phase("running", "switching")?;
+    op.phase(State::Running, Phase::Switching)?;
     op.action("current", || switch_current(host, &plan, false))?;
     if let Some(before) = &plan.fixed.stable_current
         && before.leaf != plan.stable_target()
@@ -827,7 +893,7 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
         }
         op.action(&format!("file:{}", file.path), || {
             files::switch(
-                &host.home,
+                host.root(file.root),
                 &file.path,
                 &file.before.leaf,
                 &file.after,
@@ -835,15 +901,15 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
             )
         })?;
     }
-    op.phase("running", "unit_actions")?;
+    op.phase(State::Running, Phase::UnitActions)?;
     for unit in &plan.fixed.units {
         if unit.before.leaf == unit.after {
             continue;
         }
         op.action(&format!("unit:{}", unit.name), || {
             files::switch(
-                &host.home,
-                &units::unit_path(&unit.name),
+                host.unit_root(),
+                &host.unit_path(&unit.name),
                 &unit.before.leaf,
                 &unit.after,
                 &unit.before.parents,
@@ -862,15 +928,19 @@ fn perform(host: &Host, op: &mut Operation) -> Result<(), E> {
     }
     let protected = units::protected_units(&checked.trust, plan_protected(&plan.fixed.units));
     for (i, unit) in plan.fixed.units.iter().enumerate() {
-        if unit.after == unit.before.leaf && !unit_job(&unit.action) {
+        if unit.after == unit.before.leaf && !unit.action.job().is_some() {
             continue;
         }
-        let result = if unit_job(&unit.action) {
+        let result = if unit.action.job().is_some() {
             op.job(host, unit, &protected)
         } else {
             Ok(())
         };
-        op.status.units[i].result = if result.is_ok() { "done" } else { "failed" }.into();
+        op.status.units[i].result = if result.is_ok() {
+            Outcome::Done
+        } else {
+            Outcome::Failed
+        };
         op.snapshot()?;
         result?;
     }
@@ -994,7 +1064,7 @@ pub fn actual_store(host: &Host, backend: Backend, logical: &Path) -> PathBuf {
 
 pub fn verify_roots(host: &Host, profile: &str, n: u64, manifest: &Manifest) -> Result<(), E> {
     let roots = host.generation(profile, n)?.join("roots");
-    let expected: std::collections::BTreeSet<_> = manifest
+    let expected: BTreeSet<_> = manifest
         .lock
         .closure
         .keys()
@@ -1006,7 +1076,7 @@ pub fn verify_roots(host: &Host, profile: &str, n: u64, manifest: &Manifest) -> 
             )
         })
         .collect();
-    let found: std::collections::BTreeSet<_> = fs::read_dir(roots)
+    let found: BTreeSet<_> = fs::read_dir(roots)
         .map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 Failure::preconditions("generation roots are absent")
@@ -1032,7 +1102,7 @@ pub fn verify_roots(host: &Host, profile: &str, n: u64, manifest: &Manifest) -> 
 /// Confirms that the nix-daemon registered every generation root as an indirect GC root.
 pub fn verify_daemon_roots(host: &Host, profile: &str, n: u64, auto: &Path) -> Result<(), E> {
     let roots = host.generation(profile, n)?.join("roots");
-    let registered: std::collections::BTreeSet<PathBuf> = fs::read_dir(auto)
+    let registered: BTreeSet<PathBuf> = fs::read_dir(auto)
         .map_err(Failure::io)?
         .filter_map(|entry| entry.ok().and_then(|e| fs::read_link(e.path()).ok()))
         .collect();
@@ -1088,35 +1158,60 @@ fn restore(host: &Host, op: &mut Operation) -> Result<(), E> {
         events
             .iter()
             .rev()
-            .find(|e| e.target == target && e.phase != "recovering")
-            .is_some_and(|e| e.event != "error" || e.code.as_deref() == Some("IO_ERROR"))
+            .find(|e| e.target == target && e.phase != Phase::Recovering)
+            .is_some_and(|e| e.event != EventKind::Error || e.code.as_deref() == Some("IO_ERROR"))
     };
     let plan = op.plan.clone();
-    let reverse = |path: &str, previous: &files::Snapshot, proposed: &Leaf| -> Result<(), E> {
-        let actual = files::snapshot(&host.home, path)?;
+    let reverse = |root: LinkRoot,
+                   path: &str,
+                   previous: &files::Snapshot,
+                   proposed: &Leaf|
+     -> Result<(), E> {
+        let root = host.root(root);
+        let actual = files::snapshot(root, path)?;
         if (actual.leaf == previous.leaf && !actual.backup) || actual.leaf != *proposed {
             return Ok(());
         }
-        files::switch(
-            &host.home,
-            path,
-            proposed,
-            &previous.leaf,
-            &previous.parents,
-        )
+        files::switch(root, path, proposed, &previous.leaf, &previous.parents)
     };
     for unit in plan.fixed.units.iter().rev() {
         let target = format!("unit:{}", unit.name);
         if attempted(&target) {
             op.action(&target, || {
-                reverse(&units::unit_path(&unit.name), &unit.before, &unit.after)
+                reverse(
+                    host.units.root,
+                    &host.unit_path(&unit.name),
+                    &unit.before,
+                    &unit.after,
+                )
             })?;
         }
     }
     for file in plan.fixed.files.iter().rev() {
         let target = format!("file:{}", file.path);
         if attempted(&target) {
-            op.action(&target, || reverse(&file.path, &file.before, &file.after))?;
+            op.action(&target, || {
+                reverse(file.root, &file.path, &file.before, &file.after)
+            })?;
+        }
+    }
+    let started = |target: &str| {
+        events
+            .iter()
+            .any(|e| e.target == target && e.phase != Phase::Recovering)
+    };
+    for unit in &plan.fixed.units {
+        if started(&format!("unit:{}", unit.name)) {
+            files::remove_created_parents(
+                host.unit_root(),
+                &host.unit_path(&unit.name),
+                &unit.before,
+            )?;
+        }
+    }
+    for file in &plan.fixed.files {
+        if started(&format!("file:{}", file.path)) {
+            files::remove_created_parents(host.root(file.root), &file.path, &file.before)?;
         }
     }
     if attempted("stable-current") {
@@ -1148,14 +1243,13 @@ fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(),
         .units
         .iter()
         .rev()
-        .filter(|u| unit_job(&u.action))
+        .filter(|u| u.action.job().is_some())
     {
         let target = format!("job:{}", unit.name);
         let latest = |recovering| {
-            events
-                .iter()
-                .rev()
-                .find(|event| event.target == target && (event.phase == "recovering") == recovering)
+            events.iter().rev().find(|event| {
+                event.target == target && (event.phase == Phase::Recovering) == recovering
+            })
         };
         let Some(forward) = latest(false) else {
             continue;
@@ -1165,7 +1259,9 @@ fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(),
             uncertain |= !undo.unit.as_ref().is_some_and(|s| s.matches(&state, &boot));
             continue;
         }
-        if forward.event == "error" && same_activity(&state, &unit.active_state, &unit.invocation) {
+        if forward.event == EventKind::Error
+            && same_activity(&state, &unit.active_state, &unit.invocation)
+        {
             continue;
         }
         if !forward
@@ -1176,7 +1272,7 @@ fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(),
             uncertain = true;
             continue;
         }
-        let trust = crate::environment_lock::Trust::load(&host.trust, host.uid)
+        let trust = crate::environment::lock::Trust::load(&host.trust, host.uid)
             .map_err(Failure::invalid)?;
         if (unit.name == "tmux-server.service" || trust.protected_units.contains(&unit.name))
             && !plan.fixed.allow_protected.contains(&unit.name)
@@ -1185,17 +1281,16 @@ fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(),
             continue;
         }
         let mut undo = unit.clone();
-        undo.action = match unit.action.as_str() {
-            "start" if !state.active()? => continue,
-            "start" => "stop",
-            "stop" => "start",
-            "reload" if !state.active()? || state.get("CanReload") != "yes" => {
+        undo.action = match unit.action {
+            UnitAction::Start if !state.active()? => continue,
+            UnitAction::Start => UnitAction::Stop,
+            UnitAction::Stop => UnitAction::Start,
+            UnitAction::Reload if !state.active()? || state.get("CanReload") != "yes" => {
                 uncertain = true;
                 continue;
             }
             action => action,
-        }
-        .into();
+        };
         undo.after = unit.before.leaf.clone();
         undo.active_state = state.get("ActiveState").into();
         undo.invocation = state.get("InvocationID").into();
@@ -1216,28 +1311,72 @@ fn restore_jobs(host: &Host, op: &mut Operation, events: &[Event]) -> Result<(),
     Ok(())
 }
 
-pub fn needed_generations(
-    host: &Host,
-    profile: &str,
-) -> Result<std::collections::BTreeSet<u64>, E> {
-    let mut keep = std::collections::BTreeSet::new();
+/// The operation that made the current generation active, whose origin is the
+/// generation to return to.
+fn activating<'a>(
+    operations: impl DoubleEndedIterator<Item = &'a Status>,
+    current: Option<u64>,
+) -> Option<&'a Status> {
+    operations
+        .rev()
+        .find(|op| op.state == State::Succeeded && current == Some(op.to_generation))
+}
+
+pub fn needed_generations(host: &Host, profile: &str) -> Result<BTreeSet<u64>, E> {
     let current = host.current(profile)?;
-    keep.extend(current);
-    let mut found_previous = false;
-    for (_, op) in workers(host)?.into_iter().rev() {
-        if op.profile != profile {
-            continue;
-        }
-        if !found_previous && op.state == "succeeded" && current == Some(op.to_generation) {
-            keep.extend(op.from_generation);
-            found_previous = true;
-        }
-        if !op.terminal() || op.state == "needs_recovery" {
+    let operations = profile_operations(host, profile)?;
+    let mut keep: BTreeSet<u64> = current.into_iter().collect();
+    if let Some(op) = activating(operations.iter().map(|(_, s)| s), current) {
+        keep.extend(op.from_generation);
+    }
+    for (_, op) in operations {
+        if !op.settled() {
             keep.extend(op.from_generation);
             keep.insert(op.to_generation);
         }
     }
     Ok(keep)
+}
+
+fn profile_operations(host: &Host, profile: &str) -> Result<Vec<(PathBuf, Status)>, E> {
+    let mut operations = workers(host)?;
+    operations.retain(|(_, op)| op.profile == profile);
+    Ok(operations)
+}
+
+/// Lists the settled operations of `profile` beyond the `keep` most recent
+/// ones and removes them when `apply` is set. Operations that are running,
+/// need recovery or made the current generation active always stay.
+pub fn prune_operations(
+    host: &Host,
+    profile: &str,
+    keep: usize,
+    apply: bool,
+) -> Result<Vec<String>, E> {
+    let operations = profile_operations(host, profile)?;
+    let current = host.current(profile)?;
+    let activating =
+        activating(operations.iter().map(|(_, s)| s), current).map(|op| op.operation_id.clone());
+    let mut removed = vec![];
+    for (dir, op) in operations
+        .iter()
+        .rev()
+        .filter(|(_, op)| op.settled())
+        .skip(keep)
+        .filter(|(_, op)| Some(&op.operation_id) != activating.as_ref())
+    {
+        if apply {
+            fs::remove_dir_all(dir).map_err(Failure::io)?;
+        }
+        removed.push(op.operation_id.clone());
+    }
+    if apply && !removed.is_empty() {
+        File::open(host.state.join("operations"))
+            .and_then(|d| d.sync_all())
+            .map_err(Failure::io)?;
+    }
+    removed.reverse();
+    Ok(removed)
 }
 
 fn plan_protected(plans: &[units::UnitPlan]) -> impl Iterator<Item = &str> {

@@ -4,12 +4,12 @@ use std::process::{Command, Stdio};
 
 use vug::declaration::Backend;
 
+use crate::environment::cli;
+use crate::environment::files::private_dir;
+use crate::environment::host;
+use crate::environment::lock::{Lock, Trust, open_owned};
+use crate::environment::units::{self, CredentialUnit};
 use crate::environment::{self as env, Checked, E, Failure, Host, Manifest};
-use crate::environment_cli;
-use crate::environment_files::private_dir;
-use crate::environment_host as host;
-use crate::environment_lock::{Lock, Trust, open_owned};
-use crate::environment_units::{self as units, CredentialUnit};
 
 const LIMIT: usize = 1024 * 1024;
 
@@ -121,7 +121,7 @@ fn decrypt(
     let executable = tool(&manifest.lock, "sops");
     let sandboxed = manifest.declaration.profile.store_backend == Backend::VugOwned && !mounted;
     let mut command = if sandboxed {
-        let mut command = environment_cli::mount_command(host, manifest)?;
+        let mut command = cli::mount_command(host, manifest)?;
         command.args(["--unsetenv", "PATH", "--"]).arg(executable);
         command
     } else {
@@ -159,12 +159,13 @@ fn decrypt(
             "SOPS could not decrypt credential {id}"
         )));
     }
-    select_scalar(&output, &secret.key)
+    select_string(&output, &secret.key)
         .map_err(|e| Failure::invalid(format!("credential {id}: {e}")))
 }
 
-/// The UTF-8 text of the scalar at `key` in a decrypted SOPS document.
-fn select_scalar(document: &[u8], key: &[String]) -> Result<Vec<u8>, String> {
+/// The string at `key` in a decrypted SOPS document. Numbers and booleans are
+/// refused because their original spelling is lost in the decoded document.
+fn select_string(document: &[u8], key: &[String]) -> Result<Vec<u8>, String> {
     let mut value: serde_json::Value =
         serde_json::from_slice(document).map_err(|_| "SOPS output is not a document")?;
     for segment in key {
@@ -181,9 +182,10 @@ fn select_scalar(document: &[u8], key: &[String]) -> Result<Vec<u8>, String> {
     }
     match value {
         serde_json::Value::String(text) => Ok(text.into_bytes()),
-        serde_json::Value::Number(n) => Ok(n.to_string().into_bytes()),
-        serde_json::Value::Bool(b) => Ok(b.to_string().into_bytes()),
-        _ => Err("value is not a UTF-8 scalar".into()),
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+            Err("value is not a string; quote it in the encrypted YAML".into())
+        }
+        _ => Err("value is not a string".into()),
     }
 }
 
@@ -203,7 +205,7 @@ pub fn preflight(host: &Host, trust: &Trust, manifest: &Manifest, n: u64) -> Res
 
 pub fn worker(host: &Host, profile: &str, n: u64, unit: &str) -> Result<(), E> {
     let dir = host.generation(profile, n)?;
-    let lease = environment_cli::lease(&dir)?;
+    let lease = cli::lease(&dir)?;
     lease.lock_shared().map_err(Failure::io)?;
     let mut manifest = env::manifest(host, profile, n)?;
     manifest
@@ -240,30 +242,31 @@ pub fn collect(host: &Host, profile: &str, n: u64) -> Result<(), E> {
 }
 
 #[cfg(test)]
-mod scalar_tests {
-    use super::select_scalar;
+mod tests {
+    use super::select_string;
 
     #[test]
-    fn credentials_must_be_scalars() {
+    fn credentials_must_be_strings() {
         let doc = br#"{"db":{"password":"p\u00e4ss","port":5432,"tls":true,"opts":{"a":1},"list":["x"],"none":null}}"#;
         let key = |k: &[&str]| k.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(
-            select_scalar(doc, &key(&["db", "password"])).unwrap(),
+            select_string(doc, &key(&["db", "password"])).unwrap(),
             "p\u{e4}ss".as_bytes()
         );
-        assert_eq!(select_scalar(doc, &key(&["db", "port"])).unwrap(), b"5432");
         assert_eq!(
-            select_scalar(doc, &key(&["db", "list", "0"])).unwrap(),
+            select_string(doc, &key(&["db", "list", "0"])).unwrap(),
             b"x"
         );
         for bad in [
-            &["db", "opts"][..],
+            &["db", "port"][..],
+            &["db", "tls"],
+            &["db", "opts"],
             &["db", "list"],
             &["db", "none"],
             &["db", "missing"],
         ] {
-            assert!(select_scalar(doc, &key(bad)).is_err());
+            assert!(select_string(doc, &key(bad)).is_err());
         }
-        assert!(select_scalar(b"\xff", &key(&["a"])).is_err());
+        assert!(select_string(b"\xff", &key(&["a"])).is_err());
     }
 }

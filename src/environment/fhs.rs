@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::environment::{E, Failure};
+use crate::environment::{E, Failure, Host};
 
 const ETC: &[&str] = &[
     "/etc/passwd",
@@ -47,6 +47,73 @@ pub struct Sandbox<'a> {
     pub home: PathBuf,
     pub uid: u32,
     pub path: OsString,
+    /// Host paths a project binding must not expose.
+    pub protected: Vec<PathBuf>,
+}
+
+/// The trust policy, generations, private store and user units of `host`.
+pub fn protected_paths(host: &Host) -> Vec<PathBuf> {
+    vec![
+        host.trust.clone(),
+        host.state.clone(),
+        host.store.clone(),
+        host.config.join("systemd"),
+        host.home.join(".config/systemd"),
+    ]
+}
+
+/// The paths `path` names: its canonical form, and the canonical form of its
+/// directory with its own name kept, which differ when `path` is a symlink.
+/// Components that do not exist yet are kept as they are.
+fn locations(path: &Path) -> [PathBuf; 2] {
+    fn existing(path: &Path) -> PathBuf {
+        path.canonicalize()
+            .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => existing(parent).join(name),
+                _ => path.to_owned(),
+            })
+    }
+    let named = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => existing(parent).join(name),
+        _ => path.to_owned(),
+    };
+    [existing(path), named]
+}
+
+/// Refuses a project directory that holds Home, or that overlaps vug's own
+/// state, the user units or the runtime directory.
+fn check_project(
+    sandbox: &Sandbox,
+    bind: &str,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<(), E> {
+    let [project, _] = locations(&sandbox.project);
+    if project == Path::new("/")
+        || sandbox.home.starts_with(&project)
+        || locations(&sandbox.home)
+            .iter()
+            .any(|home| home.starts_with(&project))
+    {
+        return Err(Failure::invalid(format!(
+            "{bind} must not expose / or the whole home directory"
+        )));
+    }
+    let runtime = env("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| Path::new("/run/user").join(sandbox.uid.to_string()));
+    for protected in sandbox.protected.iter().chain([&runtime]) {
+        if locations(protected)
+            .iter()
+            .any(|p| p.starts_with(&project) || project.starts_with(p))
+        {
+            return Err(Failure::invalid(format!(
+                "{bind} must not expose {}",
+                protected.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves symlinks in `source` the way the namespace would see them and
@@ -134,10 +201,11 @@ pub fn command(
     let mut push = |values: &[&dyn AsRef<std::ffi::OsStr>]| {
         args.extend(values.iter().map(|v| v.as_ref().to_owned()));
     };
+    push(&[&"--unshare-user", &"--unshare-pid", &"--unshare-ipc"]);
+    if !sandbox.binds.iter().any(|bind| bind == "network") {
+        push(&[&"--unshare-net"]);
+    }
     push(&[
-        &"--unshare-user",
-        &"--unshare-pid",
-        &"--unshare-ipc",
         &"--new-session",
         &"--die-with-parent",
         &"--clearenv",
@@ -149,7 +217,19 @@ pub fn command(
         &"/dev/shm",
         &"--tmpfs",
         &"/tmp",
+        &"--dir",
+        &sandbox.home,
     ]);
+    // The project comes first, so no project file can cover a locked path, a
+    // generation or a socket bound after it.
+    let mut chdir = sandbox.home.clone();
+    for (bind, kind) in [("project-ro", "--ro-bind"), ("project-rw", "--bind")] {
+        if sandbox.binds.iter().any(|b| b == bind) {
+            check_project(sandbox, bind, env)?;
+            push(&[&kind, &sandbox.project, &sandbox.project]);
+            chdir = sandbox.project.clone();
+        }
+    }
     for (source, target) in &sandbox.store {
         // A store object that is a symlink is recreated as one, so its target
         // resolves inside the sandbox instead of being followed by bubblewrap.
@@ -182,7 +262,6 @@ pub fn command(
     for path in ETC {
         push(&[&"--ro-bind-try", path, path]);
     }
-    push(&[&"--dir", &sandbox.home]);
     for path in &sandbox.extra {
         push(&[&"--ro-bind", path, path]);
     }
@@ -192,27 +271,12 @@ pub fn command(
         .collect();
     vars.push(("HOME".into(), sandbox.home.clone().into_os_string()));
     vars.push(("PATH".into(), sandbox.path.clone()));
-    let mut chdir = sandbox.home.clone();
     for bind in sandbox.binds {
         match bind.as_str() {
-            "project-ro" | "project-rw" => {
-                let home = sandbox.home.canonicalize();
-                if sandbox.project == Path::new("/")
-                    || sandbox.home.starts_with(&sandbox.project)
-                    || home.is_ok_and(|home| home.starts_with(&sandbox.project))
-                {
-                    return Err(Failure::invalid(format!(
-                        "{bind} must not expose / or the whole home directory"
-                    )));
-                }
-                let kind = if bind == "project-rw" {
-                    "--bind"
-                } else {
-                    "--ro-bind"
-                };
-                push(&[&kind, &sandbox.project, &sandbox.project]);
-                chdir = sandbox.project.clone();
-            }
+            // Bound before the locked paths.
+            "project-ro" | "project-rw" => (),
+            // Read when the namespaces are unshared.
+            "network" => (),
             "x11" => {
                 let display = env("DISPLAY")
                     .and_then(|d| d.into_string().ok())
@@ -516,11 +580,12 @@ mod tests {
             home: PathBuf::from("/home/vug-test"),
             uid: unsafe { libc::getuid() },
             path: "/usr/bin".into(),
+            protected: vec![],
         }
     }
 
     fn bwrap_usable() -> bool {
-        Command::new(crate::environment_host::bwrap().unwrap())
+        Command::new(crate::environment::tools::bwrap().unwrap())
             .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
             .status()
             .is_ok_and(|s| s.success())
@@ -577,7 +642,7 @@ mod tests {
     fn run_true(store: &Path, mappings: &[(String, String)]) -> std::process::ExitStatus {
         let sandbox = sandbox(store, mappings, &[]);
         let mut command = command(
-            &crate::environment_host::bwrap().unwrap(),
+            &crate::environment::tools::bwrap().unwrap(),
             &sandbox,
             &|_| None,
         )
@@ -789,11 +854,96 @@ mod tests {
             home: base.home.clone(),
             uid: base.uid,
             path: base.path.clone(),
+            protected: base.protected.clone(),
         }
     }
 
     fn command_error(sandbox: &Sandbox, env: &dyn Fn(&str) -> Option<OsString>) -> Failure {
         command(Path::new("bwrap"), sandbox, env).unwrap_err()
+    }
+
+    fn arguments(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_network_namespace_is_shared_only_with_the_network_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        for (binds, isolated) in [(vec![], true), (vec!["network".to_owned()], false)] {
+            let args = arguments(
+                &command(
+                    Path::new("bwrap"),
+                    &sandbox(dir.path(), &[], &binds),
+                    &|_| None,
+                )
+                .unwrap(),
+            );
+            assert_eq!(args.iter().any(|a| a == "--unshare-net"), isolated);
+        }
+    }
+
+    #[test]
+    fn a_project_is_bound_before_everything_it_could_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("home/project");
+        fs::create_dir_all(&project).unwrap();
+        let binds = vec!["project-rw".to_owned()];
+        let mut sandbox = sandbox(dir.path(), &[], &binds);
+        sandbox.home = dir.path().join("home");
+        sandbox.project = project.clone();
+        sandbox.store = vec![(dir.path().join("object"), "/nix/store/object".into())];
+        let args = arguments(&command(Path::new("bwrap"), &sandbox, &|_| None).unwrap());
+        let at = |text: &str| args.iter().position(|a| a == text).unwrap();
+        let project = project.to_str().unwrap();
+        assert!(at(sandbox.home.to_str().unwrap()) < at(project));
+        assert!(at(project) < at("/nix/store/object"));
+        assert!(at("/nix/store/object") < at("--chdir"));
+        assert_eq!(args[at("--chdir") + 1], project);
+    }
+
+    #[test]
+    fn a_project_must_not_overlap_protected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for path in ["home/work/repo", "home/.config/systemd", "state/vug", "run"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("state"), root.join("home/work/link")).unwrap();
+        std::os::unix::fs::symlink(root.join("home/work"), root.join("trust.toml")).unwrap();
+        let runtime = root.join("run");
+        let env = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| runtime.clone().into());
+        for bind in ["project-ro", "project-rw"] {
+            let binds = vec![bind.to_owned()];
+            let mut sandbox = sandbox(&root, &[], &binds);
+            sandbox.home = root.join("home");
+            sandbox.protected = vec![
+                root.join("state/vug"),
+                root.join("home/.config/systemd"),
+                root.join("home/other/not-created"),
+            ];
+            for (project, allowed) in [
+                ("home/work/repo", true),
+                ("home", false),
+                ("", false),
+                ("state", false),
+                ("state/vug", false),
+                ("home/work/link", false),
+                ("home/.config", false),
+                ("home/other", false),
+                ("run", false),
+            ] {
+                sandbox.project = root.join(project);
+                let result = command(Path::new("bwrap"), &sandbox, &env);
+                assert_eq!(result.is_ok(), allowed, "{bind} {project}");
+            }
+            // A protected symlink is covered in its own place and at its target.
+            sandbox.protected = vec![root.join("trust.toml")];
+            sandbox.project = root.join("home/work/repo");
+            assert!(command(Path::new("bwrap"), &sandbox, &env).is_err());
+        }
     }
 
     #[test]

@@ -128,18 +128,51 @@ theorem decideMerge_append_swap (kind : ChangeClass) (a b : List CheckStatus) :
     decideMerge kind (a ++ b) = decideMerge kind (b ++ a) := by
   simp [decideMerge, Bool.or_comm]
 
+def pathCovers (origin path : List Char) : Bool :=
+  if ['/'].isSuffixOf origin then origin.isPrefixOf path
+  else origin == path || (origin ++ ['/']).isPrefixOf path
+
 def originMatches (originHost : String) (originPort : Nat) (originPath : String)
     (host : String) (port : Nat) (path : String) : Bool :=
-  originHost == host && originPort == port && originPath.toList.isPrefixOf path.toList
+  originHost == host && originPort == port && pathCovers originPath.toList path.toList
+
+theorem pathCovers_iff (origin path : List Char) :
+    pathCovers origin path = true ↔
+      origin = path ∨ (['/'] <:+ origin ∧ origin <+: path) ∨ origin ++ ['/'] <+: path := by
+  unfold pathCovers
+  split <;> rename_i slash
+  · rw [List.isSuffixOf_iff_suffix] at slash
+    rw [List.isPrefixOf_iff_prefix]
+    constructor
+    · intro h
+      exact Or.inr (Or.inl ⟨slash, h⟩)
+    · rintro (rfl | ⟨_, h⟩ | h)
+      · exact List.prefix_refl _
+      · exact h
+      · exact (List.prefix_append _ _).trans h
+  · rw [List.isSuffixOf_iff_suffix] at slash
+    simp [slash, List.isPrefixOf_iff_prefix]
 
 theorem originMatches_iff (oh h op p : String) (on n : Nat) :
-    originMatches oh on op h n p = true ↔ oh = h ∧ on = n ∧ op.toList <+: p.toList := by
-  simp [originMatches, List.isPrefixOf_iff_prefix, and_assoc]
+    originMatches oh on op h n p = true ↔
+      oh = h ∧ on = n ∧
+        (op.toList = p.toList ∨ (['/'] <:+ op.toList ∧ op.toList <+: p.toList) ∨
+          op.toList ++ ['/'] <+: p.toList) := by
+  simp only [originMatches, Bool.and_eq_true, beq_iff_eq, pathCovers_iff, and_assoc]
 
 theorem originMatches_append (h op suffix : String) (port : Nat) :
-    originMatches h port op h port (op ++ suffix) = true := by
+    originMatches h port op h port (op ++ "/" ++ suffix) = true := by
   rw [originMatches_iff]
-  exact ⟨rfl, rfl, by simp⟩
+  exact ⟨rfl, rfl, Or.inr (Or.inr ⟨suffix.toList, by simp⟩)⟩
+
+theorem originMatches_boundary (oh h op p : String) (on n : Nat)
+    (open_ : ¬ ['/'] <:+ op.toList) (m : originMatches oh on op h n p = true) :
+    p.toList = op.toList ∨ op.toList ++ ['/'] <+: p.toList := by
+  rw [originMatches_iff] at m
+  obtain ⟨_, _, same | ⟨slash, _⟩ | below⟩ := m
+  · exact Or.inl same.symm
+  · exact absurd slash open_
+  · exact Or.inr below
 
 "#
 }
@@ -148,7 +181,34 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use url::Url;
+
 use crate::naming;
+
+/// Whether `url` has the scheme, user, host and port of `origin`, and a path
+/// equal to or below the origin's. Both URLs must have a host.
+pub(crate) fn matches_origin(origin: &Url, url: &Url) -> bool {
+    // `url` knows no default port for the scheme of a Git over SSH source.
+    let port = |url: &Url| {
+        url.port_or_known_default()
+            .or_else(|| (url.scheme() == "git+ssh").then_some(22))
+    };
+    let (Some(origin_host), Some(origin_port), Some(host), Some(port)) =
+        (origin.host_str(), port(origin), url.host_str(), port(url))
+    else {
+        return false;
+    };
+    origin.scheme() == url.scheme()
+        && origin.username() == url.username()
+        && model::origin_matches(
+            origin_host,
+            origin_port.into(),
+            origin.path(),
+            host,
+            port.into(),
+            url.path(),
+        )
+}
 
 const PACKAGE_CHECKS: [u8; 7] = [1, 3, 4, 5, 6, 7, 8];
 

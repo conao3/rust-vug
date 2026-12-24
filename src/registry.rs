@@ -8,6 +8,7 @@ use vug::starlark::{lowercase_hex, read_beneath, relative, sha256};
 
 use crate::declaration::{Visibility, check, output_name, set};
 use crate::evaluate::record as evaluate_record;
+use crate::merge::matches_origin;
 use crate::naming::model;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -111,18 +112,6 @@ pub fn source_url(value: &str) -> Option<Url> {
             .iter()
             .any(|s| value.to_ascii_lowercase().contains(s));
     (safe && matches!(url.scheme(), "https" | "git+ssh")).then_some(url)
-}
-
-fn matches_prefix(value: &Url, prefix: &Url) -> bool {
-    value.scheme() == prefix.scheme()
-        && value.host() == prefix.host()
-        && value.port() == prefix.port()
-        && value.username() == prefix.username()
-        && (value.path() == prefix.path()
-            || value
-                .path()
-                .strip_prefix(prefix.path().trim_end_matches('/'))
-                .is_some_and(|p| p.starts_with('/')))
 }
 
 fn recipe_file(recipe: &str) -> bool {
@@ -237,7 +226,7 @@ fn read_record(
             .sources
             .iter()
             .filter_map(|base| source_url(base))
-            .any(|base| matches_prefix(&url, &base)),
+            .any(|base| matches_origin(&base, &url)),
         || "source URL outside declared upstream prefixes".into(),
     )?;
     for list in [&mut record.dependencies.build, &mut record.dependencies.run] {
@@ -375,6 +364,7 @@ fn scan(root: &Path, report: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct OverlayRecord {
     pub package: Package,
     pub record: Record,
@@ -383,6 +373,7 @@ pub struct OverlayRecord {
 }
 
 /// Read a validated overlay and the pinned paths of its custom recipe and patches.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn overlay_record(
     root: &Path,
     name: &str,

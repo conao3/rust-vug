@@ -158,6 +158,13 @@ fn sync_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether vug installed `path` into `store`.
+pub(super) fn is_owned(store: &Path, path: &StorePath) -> bool {
+    fs::symlink_metadata(store.join(".vug-owned").join(path.basename())).is_ok_and(|m| m.is_file())
+}
+
+/// Installs the entries that are missing, and replaces owned entries whose
+/// content no longer matches.
 pub(super) fn realize_typed<R: Read>(
     closure: &Closure,
     store: &Path,
@@ -174,10 +181,19 @@ pub(super) fn realize_typed<R: Read>(
     remove(&slot).map_err(at)?;
 
     let mut missing = Vec::new();
+    let mut damaged = BTreeSet::new();
     for entry in closure.entries() {
         let path = store.path.join(entry.store_path().basename());
         match fs::symlink_metadata(&path) {
-            Ok(_) => verify(&path, entry).map_err(FetchError::Invalid)?,
+            Ok(_) => {
+                if let Err(message) = verify(&path, entry) {
+                    if !is_owned(&store.path, entry.store_path()) {
+                        return Err(FetchError::Invalid(message));
+                    }
+                    damaged.insert(entry.store_path().basename());
+                    missing.push(entry);
+                }
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => missing.push(entry),
             Err(error) => {
                 return Err(FetchError::Transport(format!(
@@ -203,6 +219,13 @@ pub(super) fn realize_typed<R: Read>(
             fs::rename(&source, &slot).map_err(at)?;
             nar::freeze(&slot).map_err(at)?;
             sync_tree(&slot).map_err(at)?;
+            if damaged.contains(name) {
+                renameat_with(CWD, &slot, CWD, &dest, RenameFlags::EXCHANGE)
+                    .map_err(|error| at(error.into()))?;
+                sync_dir(&store.path).map_err(at)?;
+                remove(&slot).map_err(at)?;
+                continue;
+            }
             match fs::remove_file(&marker) {
                 Ok(()) => (),
                 Err(error) if error.kind() == ErrorKind::NotFound => (),

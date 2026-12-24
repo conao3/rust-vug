@@ -33,18 +33,26 @@ building packages on the client. A saved plan can change vug-owned dotfiles
 and user services, with a persistent journal and retained generations.
 
 ```console
-$ vug home plan > plan.json
-$ vug home apply --plan plan.json --wait
+$ vug plan
+$ vug switch
 $ vug home status --profile demo
 ```
 
-These commands require a declaration, signed lock, and per-user trust policy.
+`vug plan` shows what would change without changing anything, and `vug switch`
+plans again and applies the result. To apply exactly the plan you reviewed,
+save it with `vug home plan > plan.json` and pass it to
+`vug home apply --plan plan.json --wait`. These commands require a declaration, signed lock, and per-user trust policy.
 See [User environments](docs/home.md) for the setup and current limits.
 
 ## Installation
 
 Install from crates.io with `cargo install vug`. For sandboxed commands,
 install Bubblewrap so that `bwrap` is on your `PATH`.
+
+User environments run on Linux only. On macOS (`aarch64-darwin`), `vug` offers
+`vug version` and the `vug record` checks (`check-tree`, `decide-merge` and
+`verify-provenance`); it has no `plan`, `switch`, `home`, `store`, `system` or
+`record lock` command there.
 
 The [Linux release archive](https://github.com/conao3/rust-vug/releases)
 includes its own `vug-bwrap`. Keep it next to `vug` when unpacking the archive.
@@ -87,8 +95,8 @@ $ nix develop --command make audit
 `make check` runs the format check, Clippy, the Lean proof build, leankeel proof
 hygiene for `lean/LeanRustGen/Embed/vug` using `leankeel.toml`, the generated-file
 consistency check, and the tests. `make audit` runs [leanassay](https://github.com/conao3/lean-leanassay/tree/da091b2d76c449ecb2894de1e7f9650c5a2edb0f) on the theorems and treats audit warnings as errors.
-The audit covers 9 functions and 75 mutants, with 72 killed, 3 stillborn,
-zero holes, zero untested mutants and zero timeouts. Run it after changing a
+The audit covers 10 functions and 82 mutants, with 78 killed, 3 stillborn,
+1 equivalent, zero holes, zero untested mutants and zero timeouts. Run it after changing a
 generated function or a theorem. `nix build` produces
 `./result/bin/vug`.
 
@@ -104,3 +112,14 @@ to crates.io, and attaches
 `vug-<version>-x86_64-linux-musl.tar.gz` (`nix build .#release`) to the
 GitHub Release. The archive holds `vug` and `vug-bwrap`; unpack both into the
 same directory.
+
+The `tag` and `publish-crates` jobs run in the `release` environment, whose
+required reviewers approve each of them. If a run stops after its tag is
+pushed, finish that release from the existing tag:
+
+```console
+$ gh workflow run release.yml --ref master -f resume_tag=v0.3.1
+```
+
+A resumed run builds the tagged commit, skips a crate version that is already
+on crates.io, and creates the GitHub Release or replaces its archive.

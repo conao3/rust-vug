@@ -412,7 +412,7 @@ fn accepts_legacy_bzip2_with_no_compression_field() {
 }
 
 #[test]
-fn realizes_missing_nars_and_never_replaces_an_installed_path() {
+fn realizes_missing_nars_and_repairs_only_owned_paths() {
     use std::fs;
 
     let responses = fixture();
@@ -472,9 +472,29 @@ fn realizes_missing_nars_and_never_replaces_an_installed_path() {
     );
     store::realize::<Cursor<Vec<u8>>>(&closure, &dir, |_| panic!("already realized")).unwrap();
 
-    fs::set_permissions(&dep, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::write(&dep, b"corrupt").unwrap();
-    fs::set_permissions(&dep, fs::Permissions::from_mode(0o444)).unwrap();
+    let original = fs::read(&dep).unwrap();
+    let corrupt = || {
+        fs::set_permissions(&dep, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&dep, b"corrupt").unwrap();
+        fs::set_permissions(&dep, fs::Permissions::from_mode(0o444)).unwrap();
+    };
+    corrupt();
+    let failed = store::realize::<Cursor<Vec<u8>>>(&closure, &dir, |_| Err("offline".into()));
+    assert!(failed.is_err());
+    assert_eq!(fs::read(&dep).unwrap(), b"corrupt");
+    store::realize(&closure, &dir, |path| {
+        assert_eq!(path, DEP_NAR);
+        get(path)
+    })
+    .unwrap();
+    assert_eq!(fs::read(&dep).unwrap(), original);
+    assert_eq!(
+        fs::metadata(&dep).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+
+    corrupt();
+    fs::remove_file(dir.join(".vug-owned").join(dep.file_name().unwrap())).unwrap();
     let error = store::realize(&closure, &dir, get).unwrap_err();
     assert!(error.contains("NarHash"), "{error}");
     assert_eq!(fs::read(&dep).unwrap(), b"corrupt");

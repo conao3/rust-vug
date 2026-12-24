@@ -45,15 +45,258 @@ pub(crate) unsafe fn l_model_originMatches(
                 1 => {
                     x_9 = rt::lean_string_data(x_3);
                     x_10 = rt::lean_string_data(x_6);
-                    x_11 = l_List_isPrefixOf___at___00model_inPackages_spec__0(x_9, x_10);
+                    x_11 = l_model_pathCovers(x_9, x_10);
                     rt::lean_dec(x_10);
-                    rt::lean_dec(x_9);
                     return x_11;
                 }
                 _ => rt::lean_internal_panic_unreachable(),
             }
         }
         _ => rt::lean_internal_panic_unreachable(),
+    }
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_model_pathCovers(mut x_1: Obj, mut x_2: Obj) -> u8 {
+    let mut x_3: Obj = rt::lean_box(0);
+    let mut x_4: u8 = 0;
+    let mut x_5: u8 = 0;
+    let mut x_6: Obj = rt::lean_box(0);
+    let mut x_7: u8 = 0;
+    let mut x_8: u8 = 0;
+    x_3 = l_model_pathCovers___closed__0();
+    rt::lean_inc(x_1);
+    x_4 = l_List_isSuffixOf___at___00model_pathCovers_spec__0(x_3, x_1);
+    match x_4 as u32 {
+        0 => {
+            x_5 = l_List_beq___at___00model_pathCovers_spec__1(x_1, x_2);
+            match x_5 as u32 {
+                0 => {
+                    x_6 = l_List_appendTR___redArg(x_1, x_3);
+                    x_7 = l_List_isPrefixOf___at___00model_inPackages_spec__0(x_6, x_2);
+                    rt::lean_dec(x_6);
+                    return x_7;
+                }
+                1 => {
+                    rt::lean_dec(x_1);
+                    return x_5;
+                }
+                _ => rt::lean_internal_panic_unreachable(),
+            }
+        }
+        1 => {
+            x_8 = l_List_isPrefixOf___at___00model_inPackages_spec__0(x_1, x_2);
+            rt::lean_dec(x_1);
+            return x_8;
+        }
+        _ => rt::lean_internal_panic_unreachable(),
+    }
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    clippy::all
+)]
+unsafe fn l_model_pathCovers___closed__0_init() -> Obj {
+    let mut x_1: Obj = rt::lean_box(0);
+    let mut x_2: Obj = rt::lean_box(0);
+    let mut x_3: Obj = rt::lean_box(0);
+    x_1 = rt::lean_box(0);
+    x_2 = l_model_pathCovers___closed__0___boxed__const__1();
+    x_3 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
+    rt::lean_ctor_set(x_3, 0, x_2);
+    rt::lean_ctor_set(x_3, 1, x_1);
+    return x_3;
+}
+#[allow(dead_code, non_snake_case, clippy::all)]
+pub(crate) unsafe fn l_model_pathCovers___closed__0() -> Obj {
+    thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
+    if let Some(v) = CELL.with(|c| c.get().copied()) {
+        return v;
+    }
+    let v = l_model_pathCovers___closed__0_init();
+    rt::lean_mark_persistent(v);
+    CELL.with(|c| *c.get_or_init(|| v))
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    clippy::all
+)]
+unsafe fn l_model_pathCovers___closed__0___boxed__const__1_init() -> Obj {
+    let mut x_1: u32 = 0;
+    let mut x_2: Obj = rt::lean_box(0);
+    x_1 = 47u32;
+    x_2 = rt::lean_box_uint32(x_1);
+    return x_2;
+}
+#[allow(dead_code, non_snake_case, clippy::all)]
+pub(crate) unsafe fn l_model_pathCovers___closed__0___boxed__const__1() -> Obj {
+    thread_local! { static CELL: core::cell::OnceCell<Obj> = const { core::cell::OnceCell::new() }; }
+    if let Some(v) = CELL.with(|c| c.get().copied()) {
+        return v;
+    }
+    let v = l_model_pathCovers___closed__0___boxed__const__1_init();
+    rt::lean_mark_persistent(v);
+    CELL.with(|c| *c.get_or_init(|| v))
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_isSuffixOf___at___00model_pathCovers_spec__0(
+    mut x_1: Obj,
+    mut x_2: Obj,
+) -> u8 {
+    let mut x_3: Obj = rt::lean_box(0);
+    let mut x_4: Obj = rt::lean_box(0);
+    let mut x_5: u8 = 0;
+    x_3 = l_List_reverse___redArg(x_1);
+    x_4 = l_List_reverse___redArg(x_2);
+    x_5 = l_List_isPrefixOf___at___00model_inPackages_spec__0(x_3, x_4);
+    rt::lean_dec(x_4);
+    rt::lean_dec(x_3);
+    return x_5;
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_reverse___redArg(mut x_1: Obj) -> Obj {
+    let mut x_2: Obj = rt::lean_box(0);
+    let mut x_3: Obj = rt::lean_box(0);
+    x_2 = rt::lean_box(0);
+    x_3 = l_List_reverseAux___redArg(x_1, x_2);
+    return x_3;
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_reverseAux___redArg(mut x_1: Obj, mut x_2: Obj) -> Obj {
+    let mut x_3: Obj = rt::lean_box(0);
+    let mut x_4: Obj = rt::lean_box(0);
+    let mut x_6: Obj = rt::lean_box(0);
+    let mut x_7: u8 = 0;
+    let mut x_9: Obj = rt::lean_box(0);
+    let mut x_10: Obj = rt::lean_box(0);
+    let mut x_11: Obj = rt::lean_box(0);
+    let mut x_12: u8 = 0;
+    let mut __blk: u32 = 0;
+    'body: loop {
+        match __blk {
+            0 => match rt::lean_obj_tag(x_1) {
+                0 => {
+                    return x_2;
+                }
+                1 => {
+                    x_3 = rt::lean_ctor_get(x_1, 0);
+                    x_4 = rt::lean_ctor_get(x_1, 1);
+                    x_12 = (!rt::lean_is_exclusive(x_1)) as u8;
+                    match x_12 as u32 {
+                        0 => {
+                            {
+                                let t_0 = x_1;
+                                let t_1 = x_12;
+                                x_6 = t_0;
+                                x_7 = t_1;
+                            }
+                            __blk = 1;
+                            continue 'body;
+                        }
+                        1 => {
+                            rt::lean_inc(x_4);
+                            rt::lean_inc(x_3);
+                            rt::lean_dec(x_1);
+                            {
+                                let t_0 = rt::lean_box(0);
+                                let t_1 = x_12;
+                                x_6 = t_0;
+                                x_7 = t_1;
+                            }
+                            __blk = 1;
+                            continue 'body;
+                        }
+                        _ => rt::lean_internal_panic_unreachable(),
+                    }
+                }
+                _ => rt::lean_internal_panic_unreachable(),
+            },
+            1 => match x_7 as u32 {
+                0 => {
+                    rt::lean_ctor_set(x_6, 1, x_2);
+                    {
+                        let t_0 = x_6;
+                        x_9 = t_0;
+                    }
+                    __blk = 2;
+                    continue 'body;
+                }
+                1 => {
+                    x_11 = rt::lean_alloc_ctor(1, 2, 0 * core::mem::size_of::<usize>() as u32 + 0);
+                    rt::lean_ctor_set(x_11, 0, x_3);
+                    rt::lean_ctor_set(x_11, 1, x_2);
+                    {
+                        let t_0 = x_11;
+                        x_9 = t_0;
+                    }
+                    __blk = 2;
+                    continue 'body;
+                }
+                _ => rt::lean_internal_panic_unreachable(),
+            },
+            2 => {
+                {
+                    let t_0 = x_4;
+                    let t_1 = x_9;
+                    x_1 = t_0;
+                    x_2 = t_1;
+                }
+                __blk = 0;
+                continue 'body;
+            }
+            _ => rt::lean_internal_panic_unreachable(),
+        }
     }
 }
 
@@ -126,6 +369,103 @@ pub(crate) unsafe fn l_List_isPrefixOf___at___00model_inPackages_spec__0(
             _ => rt::lean_internal_panic_unreachable(),
         }
     }
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_beq___at___00model_pathCovers_spec__1(
+    mut x_1: Obj,
+    mut x_2: Obj,
+) -> u8 {
+    let mut x_3: u8 = 0;
+    let mut x_4: u8 = 0;
+    let mut x_5: u8 = 0;
+    let mut x_6: Obj = rt::lean_box(0);
+    let mut x_7: Obj = rt::lean_box(0);
+    let mut x_8: Obj = rt::lean_box(0);
+    let mut x_9: Obj = rt::lean_box(0);
+    let mut x_10: u32 = 0;
+    let mut x_11: u32 = 0;
+    let mut x_12: u8 = 0;
+    let mut x_13: u8 = 0;
+    let mut __blk: u32 = 0;
+    'body: loop {
+        match __blk {
+            0 => match rt::lean_obj_tag(x_1) {
+                0 => match rt::lean_obj_tag(x_2) {
+                    0 => {
+                        x_3 = 1u8;
+                        return x_3;
+                    }
+                    1 => {
+                        x_4 = 0u8;
+                        return x_4;
+                    }
+                    _ => rt::lean_internal_panic_unreachable(),
+                },
+                1 => match rt::lean_obj_tag(x_2) {
+                    0 => {
+                        x_5 = 0u8;
+                        return x_5;
+                    }
+                    1 => {
+                        x_6 = rt::lean_ctor_get(x_1, 0);
+                        x_7 = rt::lean_ctor_get(x_1, 1);
+                        x_8 = rt::lean_ctor_get(x_2, 0);
+                        x_9 = rt::lean_ctor_get(x_2, 1);
+                        x_10 = rt::lean_unbox_uint32(x_6);
+                        x_11 = rt::lean_unbox_uint32(x_8);
+                        x_12 = rt::lean_uint32_dec_eq(x_10, x_11);
+                        match x_12 as u32 {
+                            0 => {
+                                return x_12;
+                            }
+                            1 => {
+                                {
+                                    let t_0 = x_7;
+                                    let t_1 = x_9;
+                                    x_1 = t_0;
+                                    x_2 = t_1;
+                                }
+                                __blk = 0;
+                                continue 'body;
+                            }
+                            _ => rt::lean_internal_panic_unreachable(),
+                        }
+                    }
+                    _ => rt::lean_internal_panic_unreachable(),
+                },
+                _ => rt::lean_internal_panic_unreachable(),
+            },
+            _ => rt::lean_internal_panic_unreachable(),
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    non_snake_case,
+    unused_mut,
+    unused_assignments,
+    unused_variables,
+    unreachable_code,
+    unused_unsafe,
+    clippy::all
+)]
+pub(crate) unsafe fn l_List_appendTR___redArg(mut x_1: Obj, mut x_2: Obj) -> Obj {
+    let mut x_3: Obj = rt::lean_box(0);
+    let mut x_4: Obj = rt::lean_box(0);
+    x_3 = l_List_reverse___redArg(x_1);
+    x_4 = l_List_reverseAux___redArg(x_3, x_2);
+    return x_4;
 }
 
 #[allow(
@@ -909,6 +1249,18 @@ pub fn classify(changes: Vec<Change>) -> ChangeClass {
     }
 }
 
+#[doc = "Lean: `model.pathCovers : List Char → List Char → Bool` (module `LeanRustGen.Embed.vug.hdb88086f275b4e9b.model`)."]
+#[::leanfran::exported("model.pathCovers")]
+pub fn path_covers(origin: Vec<char>, path: Vec<char>) -> bool {
+    unsafe {
+        let __a0: Obj = rt::list_to_lean(origin, |v0| rt::ToLean::to_lean(v0));
+        let __a1: Obj = rt::list_to_lean(path, |v0| rt::ToLean::to_lean(v0));
+        let __r: u8 = l_model_pathCovers(__a0, __a1);
+        rt::lean_dec(__a1);
+        (__r) != 0
+    }
+}
+
 #[doc = "Lean: `model.decideMerge : model.ChangeClass → List model.CheckStatus → model.Decision` (module `LeanRustGen.Embed.vug.hdb88086f275b4e9b.model`)."]
 #[::leanfran::exported("model.decideMerge")]
 pub fn decide_merge(kind: ChangeClass, checks: Vec<CheckStatus>) -> Decision {
@@ -973,6 +1325,19 @@ pub mod lean {
         unsafe {
             let __a0: Obj = rt::IntoLean::<rt::List<Change>>::into_obj(changes);
             let __r: u8 = l_model_classify(__a0);
+            rt::Lean::from_owned(rt::lean_box(__r as usize))
+        }
+    }
+    #[doc = "`path_covers` on handles. Lean: `model.pathCovers : List Char → List Char → Bool` (module `LeanRustGen.Embed.vug.hdb88086f275b4e9b.model`)."]
+    pub fn path_covers(
+        origin: impl rt::IntoLean<rt::List<char>>,
+        path: impl rt::IntoLean<rt::List<char>>,
+    ) -> rt::Lean<bool> {
+        unsafe {
+            let __a0: Obj = rt::IntoLean::<rt::List<char>>::into_obj(origin);
+            let __a1: Obj = rt::IntoLean::<rt::List<char>>::into_obj(path);
+            let __r: u8 = l_model_pathCovers(__a0, __a1);
+            rt::lean_dec(__a1);
             rt::Lean::from_owned(rt::lean_box(__r as usize))
         }
     }
@@ -1046,6 +1411,19 @@ pub mod local {
         unsafe {
             let __a0: Obj = rt::IntoLean::<rt::List<Change>>::into_obj(changes);
             let __r: u8 = l_model_classify(__a0);
+            rt::Local::from_owned(rt::lean_box(__r as usize))
+        }
+    }
+    #[doc = "`path_covers` on handles. Lean: `model.pathCovers : List Char → List Char → Bool` (module `LeanRustGen.Embed.vug.hdb88086f275b4e9b.model`)."]
+    pub fn path_covers(
+        origin: impl rt::IntoLean<rt::List<char>>,
+        path: impl rt::IntoLean<rt::List<char>>,
+    ) -> rt::Local<bool> {
+        unsafe {
+            let __a0: Obj = rt::IntoLean::<rt::List<char>>::into_obj(origin);
+            let __a1: Obj = rt::IntoLean::<rt::List<char>>::into_obj(path);
+            let __r: u8 = l_model_pathCovers(__a0, __a1);
+            rt::lean_dec(__a1);
             rt::Local::from_owned(rt::lean_box(__r as usize))
         }
     }
