@@ -300,14 +300,18 @@ fn path_arguments_accept_non_utf8_without_panicking() {
 
     let dir = tempfile::tempdir().unwrap();
     let name = OsStr::from_bytes(b"registry-\xff");
-    std::fs::create_dir(dir.path().join(name)).unwrap();
+    let created = std::fs::create_dir(dir.path().join(name)).is_ok();
     let output = Command::new(env!("CARGO_BIN_EXE_vug"))
         .current_dir(dir.path())
         .args(["record", "check-tree", "--root"])
         .arg(name)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    if created {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    } else {
+        assert_ne!(output.status.code(), Some(101), "{output:?}");
+    }
 
     let output = Command::new(env!("CARGO_BIN_EXE_vug"))
         .args(["version", "compare-versions", "--right", "1", "--left"])
