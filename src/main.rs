@@ -195,29 +195,49 @@ const VALUE_OPTIONS: &[&str] = &[
     "--output",
     "--left",
     "--right",
-    "--file",
     "--input",
     "--policy",
     "--root",
-    "--keep",
     "--source-cache-dir",
+    #[cfg(target_os = "linux")]
+    "--file",
+    #[cfg(target_os = "linux")]
+    "--keep",
+    #[cfg(target_os = "linux")]
     "--candidate",
+    #[cfg(target_os = "linux")]
     "--os-candidate",
+    #[cfg(target_os = "linux")]
     "--plan",
+    #[cfg(target_os = "linux")]
     "--lock",
+    #[cfg(target_os = "linux")]
     "--allow-protected",
+    #[cfg(target_os = "linux")]
     "--operation",
+    #[cfg(target_os = "linux")]
     "--profile",
+    #[cfg(target_os = "linux")]
     "--generation",
+    #[cfg(target_os = "linux")]
     "--command",
+    #[cfg(target_os = "linux")]
     "--signing-key",
+    #[cfg(target_os = "linux")]
     "--runtime",
+    #[cfg(target_os = "linux")]
     "--trust",
+    #[cfg(target_os = "linux")]
     "--host",
+    #[cfg(target_os = "linux")]
     "--user",
+    #[cfg(target_os = "linux")]
     "--registry",
+    #[cfg(target_os = "linux")]
     "--signal",
+    #[cfg(target_os = "linux")]
     "--pid",
+    #[cfg(target_os = "linux")]
     "--unit",
 ];
 
