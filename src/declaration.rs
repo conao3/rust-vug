@@ -777,6 +777,7 @@ impl Declaration {
                                 | "ssh-agent"
                                 | "docker"
                                 | "nix-daemon"
+                                | "network"
                         )
                     })
                     && !["project-ro", "project-rw"]

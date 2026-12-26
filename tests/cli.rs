@@ -242,6 +242,19 @@ fn signatures_verify_only_with_the_right_key_and_message() {
     assert!(!vug::sign::verify(&public, "key other", &signature));
     assert!(!vug::sign::verify(&other, "key id", &signature));
     assert!(!vug::sign::verify(&public, "key id", ""));
+    for (public, signature) in [
+        (public.clone(), signature.to_uppercase()),
+        (public.clone(), format!("{signature}\n")),
+        (public.to_uppercase(), signature.clone()),
+        (format!(" {public}"), signature.clone()),
+    ] {
+        assert!(!vug::sign::verify(&public, "key id", &signature));
+    }
+    // The identity point is a small-order key: its signature with R = identity
+    // and S = 0 satisfies the verification equation for every message.
+    let identity = format!("01{}", "00".repeat(31));
+    let forged = format!("{identity}{}", "00".repeat(32));
+    assert!(!vug::sign::verify(&identity, "key id", &forged));
     assert!(vug::sign::sign("short", "key id").is_err());
 }
 
@@ -287,14 +300,18 @@ fn path_arguments_accept_non_utf8_without_panicking() {
 
     let dir = tempfile::tempdir().unwrap();
     let name = OsStr::from_bytes(b"registry-\xff");
-    std::fs::create_dir(dir.path().join(name)).unwrap();
+    let created = std::fs::create_dir(dir.path().join(name)).is_ok();
     let output = Command::new(env!("CARGO_BIN_EXE_vug"))
         .current_dir(dir.path())
         .args(["record", "check-tree", "--root"])
         .arg(name)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    if created {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    } else {
+        assert_ne!(output.status.code(), Some(101), "{output:?}");
+    }
 
     let output = Command::new(env!("CARGO_BIN_EXE_vug"))
         .args(["version", "compare-versions", "--right", "1", "--left"])
@@ -362,4 +379,20 @@ fn check_tree_rejects_nix_output_records() {
     ]);
     assert_eq!(output.status.code(), Some(254), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("unknown field `build`"));
+    for (format, report) in [
+        ("table", "Packages\tVersions\n1\t0\n"),
+        ("text", "Packages: 1\nVersions: 0\n"),
+    ] {
+        let output = vug(&[
+            "record",
+            "check-tree",
+            "--root",
+            root.path().to_str().unwrap(),
+            "--output",
+            format,
+        ]);
+        assert_eq!(output.status.code(), Some(254), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), report);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field `build`"));
+    }
 }

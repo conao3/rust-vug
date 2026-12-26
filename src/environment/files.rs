@@ -263,6 +263,35 @@ pub fn switch(
     File::from(p.dir).sync_all().map_err(Failure::io)
 }
 
+/// Removes the parent directories of `path` that were missing in `before` and
+/// are empty now, deepest first.
+pub fn remove_created_parents(root: &Path, path: &str, before: &Snapshot) -> Result<(), E> {
+    let parts = parts(path)?;
+    let parents = &parts[..parts.len() - 1];
+    for depth in (parents.len().saturating_sub(before.missing_parents)..parents.len()).rev() {
+        let directory = parents[..=depth].join("/");
+        let p = match parent(root, &directory, false) {
+            Ok(p) => p,
+            // Something other than a directory took the place of a parent.
+            Err(error) if error.code == "OWNERSHIP_CONFLICT" => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if p.missing > 0 {
+            continue;
+        }
+        if !p.identities.starts_with(&before.parents) {
+            return Ok(());
+        }
+        match unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR) {
+            Ok(()) => File::from(p.dir).sync_all().map_err(Failure::io)?,
+            Err(Errno::NOENT) => (),
+            Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => return Ok(()),
+            Err(error) => return Err(Failure::io(error)),
+        }
+    }
+    Ok(())
+}
+
 fn move_out(p: &Parent<'_>, before: &Leaf) -> Result<(), E> {
     let name = temporary_name();
     renameat_with(
@@ -308,8 +337,19 @@ fn temporary_name() -> String {
 
 pub fn desktop_entry(state: &Path, entry: &vug::declaration::DesktopEntry) -> Result<Vec<u8>, E> {
     fn value(s: &str) -> String {
-        // Preserve leading spaces as well as backslashes in desktop-entry strings.
-        s.replace('\\', "\\\\").replace(' ', "\\s")
+        // Readers trim the spaces around a value, so only those need `\s`.
+        let body = s.trim_matches(' ');
+        if body.is_empty() {
+            return "\\s".repeat(s.len());
+        }
+        let start = s.len() - s.trim_start_matches(' ').len();
+        let end = s.len() - s.trim_end_matches(' ').len();
+        format!(
+            "{}{}{}",
+            "\\s".repeat(start),
+            body.replace('\\', "\\\\"),
+            "\\s".repeat(end)
+        )
     }
     fn argument(s: &str) -> String {
         let mut quoted = String::from("\"");
@@ -438,5 +478,46 @@ mod tests {
                 assert!(handle.join().unwrap().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn desktop_values_escape_only_the_spaces_readers_trim() {
+        for (name, line) in [
+            ("Demo program", "Name=Demo program"),
+            ("  two sides ", r"Name=\s\stwo sides\s"),
+            (r"back\slash", r"Name=back\\slash"),
+            ("  ", r"Name=\s\s"),
+        ] {
+            let entry: vug::declaration::DesktopEntry = serde_json::from_value(serde_json::json!({
+                "owner": "vug", "name": name, "package": "demo", "executable": "demo",
+            }))
+            .unwrap();
+            let text = String::from_utf8(desktop_entry(Path::new("/state"), &entry).unwrap());
+            assert!(text.unwrap().lines().any(|l| l == line), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_created_and_empty_parents_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("kept")).unwrap();
+        let before = snapshot(root, "kept/a/b/file").unwrap();
+        assert_eq!(before.missing_parents, 2);
+        // Nothing was created yet.
+        remove_created_parents(root, "kept/a/b/file", &before).unwrap();
+        fs::create_dir_all(root.join("kept/a/b")).unwrap();
+        fs::write(root.join("kept/a/user"), "").unwrap();
+        remove_created_parents(root, "kept/a/b/file", &before).unwrap();
+        assert!(!root.join("kept/a/b").exists());
+        assert!(root.join("kept/a/user").exists());
+        fs::remove_file(root.join("kept/a/user")).unwrap();
+        remove_created_parents(root, "kept/a/b/file", &before).unwrap();
+        assert!(!root.join("kept/a").exists());
+        assert!(root.join("kept").exists());
+        // A symlink that took the place of a parent is left alone.
+        std::os::unix::fs::symlink("kept", root.join("kept/a")).unwrap();
+        remove_created_parents(root, "kept/a/b/file", &before).unwrap();
+        assert!(root.join("kept/a").is_symlink());
     }
 }

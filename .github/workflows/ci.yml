@@ -32,6 +32,27 @@ jobs:
             cargo-check-${{ runner.os }}-
       - run: nix develop --command make check
 
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-check-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: nix-check-${{ runner.os }}-
+          save: false
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            audit/.lake/
+            lean/.lake/
+          key: lake-audit-${{ runner.os }}-${{ hashFiles('audit/**', 'lean/**') }}
+          restore-keys: |
+            lake-audit-${{ runner.os }}-
+      - run: nix develop --command make audit
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -43,6 +64,24 @@ jobs:
           primary-key: nix-build-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock') }}
           restore-prefixes-first-match: nix-build-${{ runner.os }}-
       - run: nix build
+
+  build-darwin:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-build-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-build-${{ runner.os }}-
+      - name: Build and test the aarch64-darwin package
+        run: nix build .#packages.aarch64-darwin.default
+      - name: Run the commands available on macOS
+        run: |
+          ./result/bin/vug version compare-versions --left 1.2 --right 1.10
+          mkdir "$RUNNER_TEMP/registry"
+          ./result/bin/vug record check-tree --root "$RUNNER_TEMP/registry"
 
   release:
     runs-on: ubuntu-latest

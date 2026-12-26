@@ -5,9 +5,9 @@ use vug::declaration::{Backend, RestartPolicy};
 use zbus::blocking::{Connection, Proxy, connection::Builder};
 use zbus::zvariant::OwnedObjectPath;
 
+use crate::environment::operation;
+use crate::environment::units::{self, ManagedUnit};
 use crate::environment::{self as env, Checked, E, Failure, Host, Inputs};
-use crate::environment_operation as operation;
-use crate::environment_units::{self as units, ManagedUnit};
 
 const SERVICE: &str = "org.freedesktop.login1";
 const OBJECT: &str = "/org/freedesktop/login1";
@@ -70,10 +70,6 @@ pub fn watcher_name(profile: &str) -> String {
         "vug-login-{}.service",
         vug::starlark::sha256(profile.as_bytes())
     )
-}
-
-pub fn want_path(profile: &str) -> String {
-    units::unit_path(&format!("default.target.wants/{}", watcher_name(profile)))
 }
 
 pub fn watcher(host: &Host, checked: &Checked, generation: u64) -> Result<ManagedUnit, E> {
@@ -187,32 +183,41 @@ pub fn revalidate(host: &Host, session: &Session) -> Result<(), E> {
     Ok(())
 }
 
-pub fn watch(host: &Host, profile: &str) -> Result<(), E> {
+/// Follows the user's logins until one fails to apply its deferred units, and
+/// returns that operation's exit code. systemd restarts the watcher, and a
+/// claimed login is not applied twice.
+pub fn watch(host: &Host, profile: &str) -> Result<i32, E> {
     host.profile(profile)?;
     let bus = connection()?;
     let manager = manager(&bus)?;
     let events = manager.receive_signal("SessionNew").map_err(Failure::io)?;
-    let process = |id: &str| {
-        let result = validate(&bus, &manager, id, host.uid).and_then(|s| {
-            if let Some(s) = s {
-                operation::login(host, profile, &s)?;
-            }
-            Ok(())
-        });
-        if let Err(err) = result {
-            eprintln!("deferred login application: {}", err.message);
-        }
+    let process = |id: &str| -> i32 {
+        validate(&bus, &manager, id, host.uid)
+            .and_then(|session| match session {
+                Some(session) => operation::login(host, profile, &session),
+                None => Ok(0),
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("deferred login application: {}", error.message);
+                0
+            })
     };
     type LoginRow = (String, u32, String, String, OwnedObjectPath);
     let existing: Vec<LoginRow> = manager.call("ListSessions", &()).map_err(Failure::io)?;
     for (id, uid, _, _, _) in existing {
         if uid == host.uid {
-            process(&id);
+            let code = process(&id);
+            if code != 0 {
+                return Ok(code);
+            }
         }
     }
     for message in events {
         if let Ok((id, _)) = message.body().deserialize::<(String, OwnedObjectPath)>() {
-            process(&id);
+            let code = process(&id);
+            if code != 0 {
+                return Ok(code);
+            }
         }
     }
     Err(Failure::io("login1 signal stream ended"))
@@ -297,6 +302,11 @@ mod tests {
                 system: "x86_64-linux".into(),
             },
             home: root.path().into(),
+            config: root.path().into(),
+            units: crate::environment::UnitDir {
+                root: crate::environment::LinkRoot::Home,
+                path: ".config/systemd/user".into(),
+            },
             state: root.path().into(),
             store: root.path().into(),
             trust: root.path().into(),

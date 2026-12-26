@@ -1,27 +1,5 @@
 #[cfg(target_os = "linux")]
 mod environment;
-#[cfg(target_os = "linux")]
-mod environment_abi;
-#[cfg(target_os = "linux")]
-mod environment_cli;
-#[cfg(target_os = "linux")]
-mod environment_credentials;
-#[cfg(target_os = "linux")]
-mod environment_fhs;
-#[cfg(target_os = "linux")]
-mod environment_files;
-#[cfg(target_os = "linux")]
-mod environment_host;
-#[cfg(target_os = "linux")]
-mod environment_lock;
-#[cfg(target_os = "linux")]
-mod environment_login;
-#[cfg(target_os = "linux")]
-mod environment_operation;
-#[cfg(target_os = "linux")]
-mod environment_record;
-#[cfg(target_os = "linux")]
-mod environment_units;
 mod evaluate;
 mod merge;
 #[cfg(target_os = "linux")]
@@ -37,15 +15,22 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use version::model::Ordering;
-#[cfg(target_os = "linux")]
 use vug::declaration;
 use vug::naming;
 
 /// Declarative user environments from signed Nix closures.
 #[derive(Parser)]
 #[command(version)]
+#[cfg_attr(
+    target_os = "linux",
+    command(
+        after_help = "Daily use:\n  vug plan      Show what would change\n  vug switch    Apply it\n  \
+                      vug home status --profile ID    Inspect the result"
+    )
+)]
 struct Cli {
-    /// Output format.
+    /// Output format. The environment commands (plan, switch, home, store,
+    /// system, record lock) report JSON only.
     #[arg(long, global = true, value_enum, default_value_t = Output::Json)]
     output: Output,
     /// Print the parsed inputs to stderr (version compare-versions only).
@@ -67,33 +52,23 @@ enum Output {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Version handling.
-    Version {
-        #[command(subcommand)]
-        command: VersionCommands,
-    },
-    /// Package records.
-    Record {
-        #[command(subcommand)]
-        command: RecordCommands,
-    },
-    /// Produce a read-only Home plan and observe any OS change.
+    /// Show what `switch` would change, without changing anything.
     #[cfg(target_os = "linux")]
-    Plan(environment_cli::PlanArgs),
-    /// Switch the OS when needed, then apply Home.
+    Plan(environment::cli::PlanArgs),
+    /// Plan again and apply: the OS when it changed, then Home.
     #[cfg(target_os = "linux")]
-    Switch(environment_cli::SwitchArgs),
-    #[cfg(target_os = "linux")]
-    #[command(hide = true)]
-    Internal {
-        #[command(subcommand)]
-        command: InternalCommands,
-    },
-    /// User environment management.
+    Switch(environment::cli::SwitchArgs),
+    /// Work on Home alone: saved plans, status, rollback and recovery.
     #[cfg(target_os = "linux")]
     Home {
         #[command(subcommand)]
-        command: environment_cli::HomeCommands,
+        command: environment::cli::HomeCommands,
+    },
+    /// The user environment store.
+    #[cfg(target_os = "linux")]
+    Store {
+        #[command(subcommand)]
+        command: StoreCommands,
     },
     /// NixOS observation.
     #[cfg(target_os = "linux")]
@@ -101,11 +76,21 @@ enum Commands {
         #[command(subcommand)]
         command: SystemCommands,
     },
-    /// The user environment store.
-    #[cfg(target_os = "linux")]
-    Store {
+    /// Package records.
+    Record {
         #[command(subcommand)]
-        command: StoreCommands,
+        command: RecordCommands,
+    },
+    /// Version handling.
+    Version {
+        #[command(subcommand)]
+        command: VersionCommands,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Internal {
+        #[command(subcommand)]
+        command: InternalCommands,
     },
 }
 
@@ -117,6 +102,9 @@ enum InternalCommands {
         signal: declaration::ReloadSignal,
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         pid: i32,
+        /// Deliver only to a process in this managed unit's control group.
+        #[arg(long)]
+        unit: Option<String>,
     },
 }
 
@@ -139,9 +127,9 @@ enum SystemCommands {
 #[derive(Subcommand)]
 enum StoreCommands {
     /// Collect unreferenced user environment generations and owned paths.
-    Gc(environment_cli::GcArgs),
+    Gc(environment::cli::GcArgs),
     /// Diagnose host prerequisites for user environments.
-    Doctor(environment_cli::DoctorArgs),
+    Doctor(environment::cli::DoctorArgs),
 }
 
 #[derive(Subcommand)]
@@ -160,7 +148,7 @@ enum RecordCommands {
     VerifyProvenance(ProvenanceArgs),
     /// Evaluate vug.star and write the signed vug.lock (management CI).
     #[cfg(target_os = "linux")]
-    Lock(environment_record::LockArgs),
+    Lock(environment::record::LockArgs),
 }
 
 #[derive(Args)]
@@ -207,29 +195,50 @@ const VALUE_OPTIONS: &[&str] = &[
     "--output",
     "--left",
     "--right",
-    "--file",
     "--input",
     "--policy",
     "--root",
-    "--keep",
     "--source-cache-dir",
+    #[cfg(target_os = "linux")]
+    "--file",
+    #[cfg(target_os = "linux")]
+    "--keep",
+    #[cfg(target_os = "linux")]
     "--candidate",
+    #[cfg(target_os = "linux")]
     "--os-candidate",
+    #[cfg(target_os = "linux")]
     "--plan",
+    #[cfg(target_os = "linux")]
     "--lock",
+    #[cfg(target_os = "linux")]
     "--allow-protected",
+    #[cfg(target_os = "linux")]
     "--operation",
+    #[cfg(target_os = "linux")]
     "--profile",
+    #[cfg(target_os = "linux")]
     "--generation",
+    #[cfg(target_os = "linux")]
     "--command",
+    #[cfg(target_os = "linux")]
     "--signing-key",
+    #[cfg(target_os = "linux")]
     "--runtime",
+    #[cfg(target_os = "linux")]
     "--trust",
+    #[cfg(target_os = "linux")]
     "--host",
+    #[cfg(target_os = "linux")]
     "--user",
+    #[cfg(target_os = "linux")]
     "--registry",
+    #[cfg(target_os = "linux")]
     "--signal",
+    #[cfg(target_os = "linux")]
     "--pid",
+    #[cfg(target_os = "linux")]
+    "--unit",
 ];
 
 /// A bare `help` at the end of the arguments asks for the help of the command
@@ -285,7 +294,30 @@ fn print_json(value: &serde_json::Value) -> Result<(), (i32, String)> {
     write_out(&format!("{text}\n"))
 }
 
+/// The commands whose report is a machine-readable JSON document.
+fn json_only(command: &Commands) -> bool {
+    match command {
+        Commands::Version { .. } => false,
+        Commands::Record { command } => match command {
+            RecordCommands::CheckTree(args) => args.evaluated,
+            RecordCommands::DecideMerge(_) | RecordCommands::VerifyProvenance(_) => false,
+            #[cfg(target_os = "linux")]
+            RecordCommands::Lock(_) => true,
+        },
+        #[cfg(target_os = "linux")]
+        Commands::Internal { .. } => false,
+        #[cfg(target_os = "linux")]
+        _ => true,
+    }
+}
+
 fn run(cli: Cli) -> Result<i32, (i32, String)> {
+    if json_only(&cli.command) && !matches!(cli.output, Output::Json) {
+        return Err((
+            version::usage_status(),
+            "this command only supports JSON output".to_owned(),
+        ));
+    }
     match &cli.command {
         Commands::Version { command } => {
             let VersionCommands::CompareVersions(args) = command;
@@ -297,49 +329,27 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
             RecordCommands::VerifyProvenance(args) => run_verify_provenance(&cli, args),
             #[cfg(target_os = "linux")]
             RecordCommands::Lock(args) => {
-                print_environment(environment_record::lock_command(args), cli.output)
+                print_environment(environment::record::lock_command(args))
             }
         },
         #[cfg(target_os = "linux")]
-        Commands::Plan(args) => print_environment(environment_cli::plan_command(args), cli.output),
+        Commands::Plan(args) => print_environment(environment::cli::plan_command(args)),
         #[cfg(target_os = "linux")]
-        Commands::Switch(args) => {
-            print_environment(environment_cli::switch_command(args), cli.output)
-        }
+        Commands::Switch(args) => print_environment(environment::cli::switch_command(args)),
         #[cfg(target_os = "linux")]
         Commands::Internal {
-            command: InternalCommands::Signal { signal, pid },
-        } => {
-            let signal = match signal {
-                declaration::ReloadSignal::Hup => libc::SIGHUP,
-                declaration::ReloadSignal::Usr1 => libc::SIGUSR1,
-                declaration::ReloadSignal::Usr2 => libc::SIGUSR2,
-            };
-            if unsafe { libc::kill(*pid, signal) } == 0 {
-                Ok(0)
-            } else {
-                Err((
-                    version::other_status(),
-                    std::io::Error::last_os_error().to_string(),
-                ))
-            }
-        }
+            command: InternalCommands::Signal { signal, pid, unit },
+        } => environment::signal::deliver(*signal, *pid, unit.as_deref())
+            .map(|()| 0)
+            .map_err(|error| (error.exit, error.message)),
         #[cfg(target_os = "linux")]
-        Commands::Home { command } => {
-            print_environment(environment_cli::home_command(command), cli.output)
-        }
+        Commands::Home { command } => print_environment(environment::cli::home_command(command)),
         #[cfg(target_os = "linux")]
         Commands::System { command } => match command {
             SystemCommands::ObserveOs {
                 candidate,
                 dry_activate,
             } => {
-                if !matches!(cli.output, Output::Json) {
-                    return Err((
-                        version::usage_status(),
-                        "system observe-os only supports JSON output".to_owned(),
-                    ));
-                }
                 let candidate = candidate.parse().map_err(input_failure)?;
                 let (report, status) = observe_os::run(&candidate, *dry_activate)?;
                 print_json(&report)?;
@@ -348,11 +358,9 @@ fn run(cli: Cli) -> Result<i32, (i32, String)> {
         },
         #[cfg(target_os = "linux")]
         Commands::Store { command } => match command {
-            StoreCommands::Gc(args) => {
-                print_environment(environment_cli::gc_command(args), cli.output)
-            }
+            StoreCommands::Gc(args) => print_environment(environment::cli::gc_command(args)),
             StoreCommands::Doctor(args) => {
-                print_environment(environment_cli::doctor_command(args), cli.output)
+                print_environment(environment::cli::doctor_command(args))
             }
         },
     }
@@ -411,12 +419,6 @@ fn run_verify_provenance(cli: &Cli, args: &ProvenanceArgs) -> Result<i32, (i32, 
 }
 
 fn run_check_tree(cli: &Cli, args: &RootArgs) -> Result<i32, (i32, String)> {
-    if args.evaluated && !matches!(cli.output, Output::Json) {
-        return Err((
-            version::usage_status(),
-            "--evaluated requires JSON output".into(),
-        ));
-    }
     let report = registry::check_tree(&args.root);
     let status = if report.errors.is_empty() {
         0
@@ -434,56 +436,34 @@ fn run_check_tree(cli: &Cli, args: &RootArgs) -> Result<i32, (i32, String)> {
         Output::Text => write_out(&format!(
             "Packages: {}\nVersions: {}\n",
             report.packages, report.versions
-        ))
-        .and_then(|()| {
-            report
-                .errors
-                .iter()
-                .try_for_each(|e| write_out(&format!("{e}\n")))
-        }),
+        )),
         Output::Table => write_out(&format!(
             "Packages\tVersions\n{}\t{}\n",
             report.packages, report.versions
-        ))
-        .and_then(|()| {
-            report
-                .errors
-                .iter()
-                .try_for_each(|e| write_out(&format!("{e}\n")))
-        }),
+        )),
     }?;
+    // JSON carries the errors in its report.
+    if !matches!(cli.output, Output::Json) {
+        for error in &report.errors {
+            eprintln!("{error}");
+        }
+    }
     Ok(status)
 }
 
+#[cfg(target_os = "linux")]
 fn input_failure(error: String) -> (i32, String) {
     (version::failure_status(), error)
 }
 
+/// Prints a command's JSON report. A failure prints its JSON on stdout and its
+/// message on stderr.
 #[cfg(target_os = "linux")]
-fn print_environment(
-    result: environment_cli::Output,
-    output: Output,
-) -> Result<i32, (i32, String)> {
+fn print_environment(result: environment::cli::Output) -> Result<i32, (i32, String)> {
     match result {
         Ok((value, code)) => {
             if let Some(value) = value {
-                match output {
-                    Output::Json => print_json(&value)?,
-                    Output::Text | Output::Table => {
-                        let separator = if matches!(output, Output::Text) {
-                            ": "
-                        } else {
-                            "\t"
-                        };
-                        if let Some(fields) = value.as_object() {
-                            for (key, field) in fields {
-                                write_out(&format!("{key}{separator}{field}\n"))?;
-                            }
-                        } else {
-                            print_json(&value)?;
-                        }
-                    }
-                }
+                print_json(&value)?;
             }
             Ok(code)
         }
@@ -507,13 +487,15 @@ fn main() {
             .ok_or_else(|| environment::Failure::invalid("profile is required"))
             .and_then(|profile| {
                 environment::Host::local()
-                    .and_then(|host| environment_login::watch(&host, &profile))
+                    .and_then(|host| environment::login::watch(&host, &profile))
             });
-        if let Err(err) = result {
-            eprintln!("{}", err.message);
-            std::process::exit(err.exit);
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("{}", err.message);
+                std::process::exit(err.exit);
+            }
         }
-        std::process::exit(0);
     }
     #[cfg(target_os = "linux")]
     if std::env::args_os()
@@ -528,7 +510,7 @@ fn main() {
                 .map_err(environment::Failure::invalid)
                 .and_then(|n| {
                     environment::Host::local()
-                        .and_then(|host| environment_credentials::worker(&host, profile, n, unit))
+                        .and_then(|host| environment::credentials::worker(&host, profile, n, unit))
                 }),
             _ => Err(environment::Failure::invalid(
                 "invalid credential worker arguments",
@@ -550,7 +532,7 @@ fn main() {
         let result = match args.as_slice() {
             [kind, id] if matches!(kind.as_str(), "apply" | "recover") => {
                 environment::Host::local()
-                    .and_then(|host| environment_operation::worker(&host, id, kind == "recover"))
+                    .and_then(|host| environment::operation::worker(&host, id, kind == "recover"))
             }
             _ => Err(environment::Failure::invalid("invalid worker arguments")),
         };

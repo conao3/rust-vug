@@ -255,7 +255,7 @@ impl Cache {
         limits: Limits,
         archive: bool,
     ) -> Result<(), Error> {
-        let mut transport = None;
+        let mut failures = Failures::default();
         for origin in origins {
             let available = self
                 .lookup(origin, object, limits)
@@ -267,13 +267,15 @@ impl Cache {
             match available {
                 Ok(true) => return Ok(()),
                 Ok(false) => (),
-                Err(Error::Transport(message)) => transport = Some(message),
-                Err(e) => return Err(e),
+                Err(error) => failures.note(error),
             }
         }
-        Err(transport.map_or_else(|| Error::Missing(object.path.to_string()), Error::Transport))
+        Err(failures.conclude(object))
     }
 
+    /// Installs `object` into `store_path` from the first origin that serves it
+    /// intact. An installed path that vug owns but that no longer matches the
+    /// signed NarHash is replaced; any other mismatching path is an error.
     pub fn realize(
         &self,
         object: &Object,
@@ -282,61 +284,92 @@ impl Cache {
         limits: Limits,
         budget: &mut u64,
     ) -> Result<(), Error> {
-        if object.local(store_path).map_err(Error::Invalid)? {
-            return Ok(());
+        match object.local(store_path) {
+            Ok(true) => return Ok(()),
+            Ok(false) => (),
+            Err(_) if store::is_owned(store_path, &object.path) => (),
+            Err(message) => return Err(Error::Invalid(message)),
         }
-        let mut transport = None;
+        let mut failures = Failures::default();
         for origin in origins {
-            let info = match self.lookup(origin, object, limits) {
-                Ok(Some(info)) => info,
-                Ok(None) => continue,
-                Err(Error::Transport(message)) => {
-                    transport = Some(message);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let maximum = limits.file_bytes.min(*budget);
-            let expected = info.file_size.unwrap_or(maximum);
-            if maximum == 0 || expected > maximum {
-                return Err(Error::Invalid(
-                    "compressed NAR exceeds transfer limit".into(),
-                ));
+            match self.realize_from(origin, object, store_path, limits, budget) {
+                Ok(true) => return Ok(()),
+                Ok(false) => (),
+                Err(error) => failures.note(error),
             }
-            let response = match self.get(origin, &info.url) {
-                Ok(Some(response)) => response,
-                Ok(None) => continue,
-                Err(Error::Transport(message)) => {
-                    transport = Some(message);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let transferred = std::rc::Rc::new(std::cell::Cell::new(0u64));
-            let reader = CountingReader {
-                inner: response,
-                count: std::rc::Rc::clone(&transferred),
-            };
-            let cell = std::cell::RefCell::new(Some(reader));
-            let mut object_limits = limits;
-            object_limits.total_file_bytes = maximum;
-            let closure = Closure {
-                entries: vec![info],
-                limits: object_limits,
-            };
-            store::realize_typed(&closure, store_path, |_| {
-                cell.borrow_mut()
-                    .take()
-                    .ok_or_else(|| "cache response already consumed".into())
-            })
-            .map_err(|error| match error {
-                FetchError::Invalid(message) => Error::Invalid(message),
-                FetchError::Transport(message) => Error::Transport(message),
-            })?;
-            *budget = budget.saturating_sub(transferred.get());
-            return Ok(());
         }
-        Err(transport.map_or_else(|| Error::Missing(object.path.to_string()), Error::Transport))
+        Err(failures.conclude(object))
+    }
+
+    /// Whether `origin` has the object, after installing it.
+    fn realize_from(
+        &self,
+        origin: &Origin,
+        object: &Object,
+        store_path: &Path,
+        limits: Limits,
+        budget: &mut u64,
+    ) -> Result<bool, Error> {
+        let Some(info) = self.lookup(origin, object, limits)? else {
+            return Ok(false);
+        };
+        let maximum = limits.file_bytes.min(*budget);
+        if maximum == 0 || info.file_size.unwrap_or(maximum) > maximum {
+            return Err(Error::Invalid(
+                "compressed NAR exceeds transfer limit".into(),
+            ));
+        }
+        let Some(response) = self.get(origin, &info.url)? else {
+            return Ok(false);
+        };
+        let transferred = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let reader = CountingReader {
+            inner: response,
+            count: std::rc::Rc::clone(&transferred),
+        };
+        let cell = std::cell::RefCell::new(Some(reader));
+        let mut object_limits = limits;
+        object_limits.total_file_bytes = maximum;
+        let closure = Closure {
+            entries: vec![info],
+            limits: object_limits,
+        };
+        let result = store::realize_typed(&closure, store_path, |_| {
+            cell.borrow_mut()
+                .take()
+                .ok_or_else(|| "cache response already consumed".into())
+        });
+        // A failed transfer counts against the budget as well.
+        *budget = budget.saturating_sub(transferred.get());
+        result.map(|()| true).map_err(|error| match error {
+            FetchError::Invalid(message) => Error::Invalid(message),
+            FetchError::Transport(message) => Error::Transport(message),
+        })
+    }
+}
+
+/// What kept each origin from serving an object. Corrupt data outranks an
+/// unreachable origin, which outranks an origin without the object.
+#[derive(Default)]
+struct Failures {
+    invalid: Option<String>,
+    transport: Option<String>,
+}
+
+impl Failures {
+    fn note(&mut self, error: Error) {
+        match error {
+            Error::Invalid(message) => self.invalid = Some(message),
+            Error::Transport(message) => self.transport = Some(message),
+            Error::Missing(_) => (),
+        }
+    }
+
+    fn conclude(self, object: &Object) -> Error {
+        self.invalid
+            .map(Error::Invalid)
+            .or(self.transport.map(Error::Transport))
+            .unwrap_or_else(|| Error::Missing(object.path.to_string()))
     }
 }
 
@@ -596,5 +629,75 @@ mod tests {
 
         let _ = cache.get(&origin, "__stop");
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_mirror_falls_through_to_the_next_origin() {
+        use sha2::{Digest as _, Sha256};
+
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x56; 32]);
+        let path: StorePath = "/nix/store/11111111111111111111111111111111-demo"
+            .parse()
+            .unwrap();
+        let nar = make_nar_regular(b"expected");
+        let object = Object {
+            path: path.clone(),
+            references: BTreeSet::new(),
+            nar_hash: super::super::nix_hash(&Sha256::digest(&nar).into()),
+            nar_size: nar.len() as u64,
+        };
+        let archive = |body: &[u8]| zstd::encode_all(make_nar_regular(body).as_slice(), 1).unwrap();
+        let info = sign_narinfo_no_filesize(&signing, "test-1", &path, "nar/a.nar.zst", &nar);
+        let serve = |info: &str, body: Vec<u8>| {
+            let (base, thread) = serve_map(std::collections::BTreeMap::from([
+                (path.narinfo_path(), info.as_bytes().to_vec()),
+                ("nar/a.nar.zst".to_owned(), body),
+            ]));
+            let keys = vec![("test-1".to_owned(), signing.verifying_key())];
+            (Origin::new(base, keys, None), thread)
+        };
+        let (bad_nar, a) = serve(&info, archive(b"corrupt!"));
+        let (bad_info, b) = serve("StorePath: nonsense\n", vec![]);
+        let (good, c) = serve(&info, archive(b"expected"));
+        let origins = [bad_nar, bad_info, good];
+        let cache = Cache(super::super::Cache {
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(std::time::Duration::from_secs(10)))
+                .build()
+                .into(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let limits = Limits::default();
+
+        assert_eq!(cache.available(&object, &origins[1..], limits), Ok(()));
+        let mut budget = limits.total_file_bytes;
+        let failed = cache.realize(&object, &origins[..2], &store, limits, &mut budget);
+        assert!(matches!(failed, Err(Error::Invalid(_))), "{failed:?}");
+        assert!(budget < limits.total_file_bytes);
+        cache
+            .realize(&object, &origins, &store, limits, &mut budget)
+            .unwrap();
+        assert_eq!(object.local(&store), Ok(true));
+
+        // An owned path that no longer matches is fetched again.
+        use std::os::unix::fs::PermissionsExt as _;
+        let installed = store.join(path.basename());
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&installed, "damaged").unwrap();
+        assert!(object.local(&store).is_err());
+        cache
+            .realize(&object, &origins, &store, limits, &mut budget)
+            .unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), b"expected");
+
+        for origin in &origins {
+            let _ = cache.get(origin, "__stop");
+        }
+        for thread in [a, b, c] {
+            thread.join().unwrap();
+        }
     }
 }

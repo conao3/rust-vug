@@ -5,6 +5,10 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Declarative user environments from signed Nix closures"
 repository = "https://github.com/conao3/rust-vug"
+readme = "README.md"
+
+[badges]
+maintenance = { status = "as-is" }
 
 [dependencies]
 blake3 = "1.8"
@@ -14,7 +18,7 @@ base64 = "0.23"
 bzip2 = "0.6"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
+serde_json = "1"
 serde_json_canonicalizer = "0.4.1"
 starlark = "=0.14.2"
 toml = "1.2.3"
@@ -23,8 +27,8 @@ url = "2.5"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 getrandom = "0.4"
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
-lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "lzip", "xz"] }
+rustix = { version = "1", features = ["fs", "process"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 tempfile = "3"
 zstd = "0.14"
 

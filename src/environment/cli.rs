@@ -12,11 +12,11 @@ use vug::declaration::Backend;
 use vug::nix_cache::StorePath;
 use vug::starlark::{read_beneath, sha256};
 
-use crate::environment::{self as env, Checked, E, Failure, Host};
-use crate::environment_fhs as fhs;
-use crate::environment_host as host;
-use crate::environment_lock::{Lock, Trust};
-use crate::environment_operation as operation;
+use crate::environment::fhs;
+use crate::environment::host;
+use crate::environment::lock::Trust;
+use crate::environment::operation;
+use crate::environment::{self as env, Checked, E, Failure, Host, tools};
 
 #[derive(Subcommand)]
 pub enum HomeCommands {
@@ -126,10 +126,10 @@ pub struct GcArgs {
     /// Profile ID whose generations to inspect or collect.
     #[arg(long)]
     profile: String,
-    /// Number of recent generations to keep (minimum 1).
+    /// Number of recent generations and finished operations to keep (minimum 1).
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
     keep: u64,
-    /// Delete unreferenced generations and owned store paths instead of dry-running.
+    /// Delete unreferenced generations, old operation records and owned store paths instead of dry-running.
     #[arg(long)]
     apply: bool,
 }
@@ -171,7 +171,7 @@ pub fn home_command(command: &HomeCommands) -> Output {
 }
 
 fn plan(host: &Host, args: &HomePlanArgs, generation: Option<u64>) -> Output {
-    let plan = env::plan(
+    let plan = env::plan::plan(
         host,
         &args.file,
         args.lock.as_deref(),
@@ -469,7 +469,7 @@ pub fn lease(dir: &Path) -> Result<File, E> {
 fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Result<i32, E> {
     let (decl, _) = env::evaluate(file, &host.ctx)?;
     decl.check_target(&host.ctx).map_err(Failure::invalid)?;
-    let (generation, manifest, _lease) = {
+    let (generation, manifest, trust, objects, _lease) = {
         let _state = host.exclusive()?;
         let n = host
             .current(&decl.profile.id)?
@@ -490,12 +490,12 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
         let lease = lease(&generation)?;
         lease.lock_shared().map_err(Failure::io)?;
         let trust = Trust::load(&host.trust, host.uid).map_err(Failure::invalid)?;
-        manifest
+        let objects = manifest
             .lock
             .clone()
             .validate(&manifest.declaration, &trust)
             .map_err(|e| Failure::preconditions(format!("applied lock rejected: {e}")))?;
-        (generation, manifest, lease)
+        (generation, manifest, trust, objects, lease)
     };
     let backend = manifest.declaration.profile.store_backend;
     let mut extra = vec![];
@@ -549,7 +549,14 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
         std::env::var_os("SHELL").unwrap_or_else(|| OsString::from("/bin/sh"))
     };
     if backend != Backend::NixDaemon {
-        verify_used(host, &manifest.lock)?;
+        // Every private-store path the run can reach is hashed before it starts.
+        host::repair_objects(
+            host,
+            &manifest.declaration.profile,
+            &manifest.lock,
+            &trust,
+            &objects,
+        )?;
     }
     let rest = if name.is_some() || argv.is_empty() {
         argv
@@ -622,8 +629,9 @@ fn run(host: &Host, file: &Path, name: Option<&str>, argv: &[OsString]) -> Resul
             home: host.home.clone(),
             uid: host.uid,
             path: inner,
+            protected: fhs::protected_paths(host),
         };
-        let mut command = fhs::command(&host::bwrap()?, &sandbox, &|k| std::env::var_os(k))?;
+        let mut command = fhs::command(&tools::bwrap()?, &sandbox, &|k| std::env::var_os(k))?;
         command.arg("--").arg(&program);
         command
     } else if backend == Backend::NixDaemon {
@@ -660,18 +668,8 @@ fn elf_executable(bytes: &[u8]) -> bool {
         }
 }
 
-/// Re-hashes every private-store path a run can reach before it starts.
-fn verify_used(host: &Host, lock: &Lock) -> Result<(), E> {
-    for (path, entry) in &lock.closure {
-        let actual = operation::actual_store(host, Backend::VugOwned, Path::new(path));
-        vug::nix_cache::verify_installed(&actual, &entry.nar_hash, entry.nar_size)
-            .map_err(Failure::preconditions)?;
-    }
-    Ok(())
-}
-
 pub fn mount_command(host: &Host, manifest: &env::Manifest) -> Result<Command, E> {
-    let bwrap = host::bwrap()?;
+    let bwrap = tools::bwrap()?;
     let mut command = Command::new(bwrap);
     command.args([
         "--unshare-user",
@@ -709,10 +707,9 @@ pub fn doctor_command(args: &DoctorArgs) -> Output {
         .map(|i| i.declaration.profile.store_backend)
     {
         Ok(Backend::NixDaemon) => {
-            match host::command(
-                host::nix(),
-                &["store", "info", "--store", "daemon", "--json"],
-            ) {
+            match tools::nix().and_then(|nix| {
+                host::command(&nix, &["store", "info", "--store", "daemon", "--json"])
+            }) {
                 Ok(info) => match serde_json::from_str::<Value>(&info)
                     .ok()
                     .and_then(|v| v["trusted"].as_bool())
@@ -757,7 +754,7 @@ pub fn doctor_command(args: &DoctorArgs) -> Output {
         }
     });
     let linger = diagnostic(host::require_linger(&host.ctx.user).as_ref().map(|_| ()));
-    let namespace = match host::bwrap().map(Command::new).ok().and_then(|mut c| {
+    let namespace = match tools::bwrap().map(Command::new).ok().and_then(|mut c| {
         c.args(["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -815,7 +812,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
         host.check_store()?;
         return Ok((
             Some(
-                json!({"schema_version":1, "retained_generations":[], "removed_generations":[], "removed_paths":[], "applied":false}),
+                json!({"schema_version":1, "retained_generations":[], "removed_generations":[], "removed_operations":[], "removed_paths":[], "applied":false}),
             ),
             0,
         ));
@@ -888,7 +885,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
                             .map_err(Failure::io)?;
                         if let Ok(name) = target.strip_prefix(&host.store) {
                             owned.insert(
-                                crate::environment_lock::store_path(&format!(
+                                crate::environment::lock::store_path(&format!(
                                     "/nix/store/{}",
                                     name.display()
                                 ))
@@ -900,12 +897,14 @@ pub fn gc_command(args: &GcArgs) -> Output {
             } else if selected {
                 current_drop.push(n);
                 if args.apply {
-                    crate::environment_credentials::collect(&host, &id, n)?;
+                    crate::environment::credentials::collect(&host, &id, n)?;
                     fs::remove_dir_all(dir).map_err(Failure::io)?;
                 }
             }
         }
     }
+    let keep = usize::try_from(args.keep).unwrap_or(usize::MAX);
+    let removed_operations = operation::prune_operations(&host, &args.profile, keep, args.apply)?;
     let removed_paths = if store_bound {
         vug::nix_cache::collect_garbage(&host.store, &owned, !args.apply)
             .map_err(Failure::io)?
@@ -916,7 +915,7 @@ pub fn gc_command(args: &GcArgs) -> Output {
     Ok((
         Some(
             json!({"schema_version":1, "retained_generations":current_keep, "removed_generations":current_drop,
-        "removed_paths":removed_paths, "applied":args.apply}),
+        "removed_operations":removed_operations, "removed_paths":removed_paths, "applied":args.apply}),
         ),
         0,
     ))
